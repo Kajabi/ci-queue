@@ -248,5 +248,11 @@ module CI::Queue
       assert(config.circuit_breakers.any? { |breaker| breaker.is_a?(CircuitBreaker::MaxConsecutiveRequeues) })
     end
 
+    def test_watchdog_timeout_disabled_by_default
+      config = Configuration.new
+
+      assert_nil config.watchdog_timeout
+    end
+
   end
 end
