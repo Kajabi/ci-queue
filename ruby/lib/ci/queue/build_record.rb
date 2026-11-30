@@ -28,6 +28,12 @@ module CI
         record_stats(stats)
       end
 
+      def record_result_reported(id); end
+
+      def awaiting_results
+        []
+      end
+
       def fetch_stats(stat_names)
         stat_names.zip(stats.values_at(*stat_names).map(&:to_f))
       end

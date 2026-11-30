@@ -46,6 +46,21 @@ module CI
 
         attr_reader :time_left, :time_left_with_no_workers
 
+        # A worker acknowledges a test before it records the result, so the queue can read as
+        # exhausted while a result is still on its way. Waits, within what's left of the report
+        # timeout, until every acknowledged test has recorded its result. Returns the tests still
+        # awaiting one (empty when all were recorded).
+        def wait_for_recorded_results(poll_interval: 0.1)
+          time_left = @time_left || config.report_timeout
+          loop do
+            awaiting = build.awaiting_results
+            return awaiting if awaiting.empty? || time_left <= 0
+
+            sleep poll_interval
+            time_left -= poll_interval
+          end
+        end
+
         private
 
         def active_workers?

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 require 'test_helper'
+require 'timeout'
 
 module Integration
   class RSpecRedisTest < Minitest::Test
@@ -420,6 +421,69 @@ module Integration
       EOS
 
       assert_equal expected_output, normalize(out)
+    end
+
+    def test_report_waits_for_a_failure_recorded_after_the_acknowledgement
+      worker = Process.spawn(
+        { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa', 'LATE_RESULT_DELAY' => '3' },
+        @exe,
+        '--queue', @redis_url,
+        '--seed', '123',
+        '--build', '1',
+        '--worker', '1',
+        '--timeout', '10',
+        chdir: 'test/fixtures/late_result/',
+        out: File::NULL,
+        err: File::NULL,
+      )
+
+      # The worker acknowledges the example (emptying the queue) about 3s before it records
+      # the failure; --report must not read the errors in between.
+      Timeout.timeout(20) { sleep 0.05 until @redis.scard('build:1:processed') == 1 }
+      assert_equal ['./spec/late_result_spec.rb[1:1]'], @redis.smembers('build:1:awaiting-results')
+      assert_empty @redis.hkeys('build:1:error-reports')
+
+      out, _err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--build', '1',
+          '--report',
+          '--timeout', '20',
+          chdir: 'test/fixtures/late_result/',
+        )
+        assert_equal 1, $?.exitstatus
+      end
+
+      assert_includes normalize(out), '1 error found'
+      assert_empty @redis.smembers('build:1:awaiting-results')
+    ensure
+      Process.wait(worker) if worker
+    end
+
+    def test_report_fails_when_an_acknowledged_test_never_records_a_result
+      # An exhausted queue (nothing queued or running) whose one test was acknowledged by a
+      # worker that died before recording its result.
+      @redis.set('build:1:master-status', 'finished')
+      @redis.set('build:1:total', '1')
+      @redis.sadd('build:1:awaiting-results', 'a_spec.rb[1:1]')
+
+      out, _err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--build', '1',
+          '--report',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+        assert_equal 1, $?.exitstatus
+      end
+
+      assert_includes normalize(out), '1 acknowledged tests never recorded a result'
+      assert_includes out, 'a_spec.rb[1:1]'
     end
 
     def test_world_wants_to_quit
