@@ -39,6 +39,25 @@ class CI::Queue::Redis::SupervisorTest < Minitest::Test
     assert_equal true, workers_done
   end
 
+  def test_wait_for_recorded_results_waits_a_minimum_when_the_report_timeout_is_used_up
+    @redis.sadd('build:42:awaiting-results', 'a_spec.rb[1:1]')
+    @supervisor.instance_variable_set(:@time_left, 0)
+    recorder = Thread.start do
+      sleep 0.5
+      @redis.srem('build:42:awaiting-results', 'a_spec.rb[1:1]')
+    end
+
+    assert_equal [], @supervisor.wait_for_recorded_results
+    recorder.join
+  end
+
+  def test_wait_for_recorded_results_gives_up_after_the_report_timeout
+    @redis.sadd('build:42:awaiting-results', 'a_spec.rb[1:1]')
+    supervisor = supervisor(timeout: 0.3)
+
+    assert_equal ['a_spec.rb[1:1]'], supervisor.wait_for_recorded_results
+  end
+
   def test_num_workers
     assert_equal 0, @supervisor.workers_count
     worker(1)

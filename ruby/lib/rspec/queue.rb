@@ -188,6 +188,15 @@ module RSpec
     RSpec::Core::Parser.prepend(ParserExtension)
 
     module ExampleExtension
+      # True once this worker acknowledged the example and until its result is recorded.
+      def ci_queue_awaiting_result?
+        !!@ci_queue_awaiting_result
+      end
+
+      def ci_queue_result_reported!
+        @ci_queue_awaiting_result = nil
+      end
+
       protected
 
       def mark_as_requeued!(reporter)
@@ -195,6 +204,7 @@ module RSpec
         # The DUP inherits instance variables from the original, but we need
         # this DUP to go through the normal finish flow to get proper metadata.
         @ci_queue_requeued = nil
+        @ci_queue_awaiting_result = nil
 
         @metadata = @metadata.dup # Avoid mutating the @metadata hash of the original Example instance
         @metadata[:execution_result] = execution_result.dup
@@ -241,9 +251,13 @@ module RSpec
             reporter.cancel_run!
             dup.mark_as_requeued!(reporter)
             return true
-          elsif reporter.acknowledge || !@exception
+          elsif (acknowledged = reporter.acknowledge) || !@exception
             # If the test was already acknowledged by another worker (we timed out)
             # Then we only record it if it is successful.
+            # The acknowledgement listed it as awaiting a result; BuildStatusRecorder clears that
+            # once the result is recorded. That can come later: a wrapper such as Datadog's can
+            # acknowledge in its traced attempt and report only in a later finish(acknowledge: false).
+            @ci_queue_awaiting_result = true if acknowledged
             super(reporter)
           else
             reporter.cancel_run!
@@ -339,6 +353,14 @@ module RSpec
           abort! queue_vanished_message("the master worker record is gone")
         end
 
+        awaiting = supervisor.wait_for_recorded_results
+        unless awaiting.empty?
+          step(red("#{awaiting.size} acknowledged tests never recorded a result"), collapsed: false)
+          puts awaiting.sort
+          puts "A worker likely died after acknowledging them; this run cannot be certified as passing."
+          return 1
+        end
+
         # TODO: better reporting
         errors = supervisor.build.error_reports.sort_by(&:first).map(&:last)
         if errors.empty?
@@ -404,7 +426,7 @@ module RSpec
       end
 
       def acknowledge
-        @queue.acknowledge(@example)
+        @queue.acknowledge(@example, await_result: true)
       end
     end
 

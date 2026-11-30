@@ -97,12 +97,16 @@ module CI
           build.report_worker_error(error)
         end
 
-        def acknowledge(test)
+        # await_result: keep the test in the build's awaiting-results set until its result is
+        # recorded (BuildRecord#record_result_reported), so a supervisor can wait for it.
+        def acknowledge(test, await_result: false)
           test_key = test.id
           raise_on_mismatching_test(test_key)
+          keys = [key('running'), key('processed'), key('owners')]
+          keys << key('awaiting-results') if await_result
           eval_script(
             :acknowledge,
-            keys: [key('running'), key('processed'), key('owners')],
+            keys: keys,
             argv: [test_key, config.redis_ttl],
           ) == 1
         end

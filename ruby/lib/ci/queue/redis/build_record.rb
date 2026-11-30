@@ -82,6 +82,17 @@ module CI
           nil
         end
 
+        # Call after the test's result is recorded: a supervisor reads the results once this set
+        # is empty (see Worker#acknowledge's await_result).
+        def record_result_reported(id)
+          redis.srem(key('awaiting-results'), id.b)
+          nil
+        end
+
+        def awaiting_results
+          redis.smembers(key('awaiting-results'))
+        end
+
         def record_flaky(id, stats: nil)
           redis.pipelined do |pipeline|
             pipeline.sadd?(
