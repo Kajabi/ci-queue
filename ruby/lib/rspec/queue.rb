@@ -255,7 +255,8 @@ module RSpec
             # If the test was already acknowledged by another worker (we timed out)
             # Then we only record it if it is successful.
             # The acknowledgement listed it as awaiting a result; BuildStatusRecorder clears that
-            # once the result is recorded, which can be later (e.g. after Datadog's retries).
+            # once the result is recorded. That can come later: a wrapper such as Datadog's can
+            # acknowledge in its traced attempt and report only in a later finish(acknowledge: false).
             @ci_queue_awaiting_result = true if acknowledged
             super(reporter)
           else
