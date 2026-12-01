@@ -51,19 +51,39 @@ module CI
         # queue empties isn't reported as missing.
         MINIMUM_RESULT_WAIT = 30
 
+        # The most time --report waits for in-flight results. A result normally lands within
+        # seconds of its acknowledgement; past this, the test's result is lost, and waiting out
+        # the rest of the report timeout only hides which tests they are (and outlasts CI
+        # no-output limits).
+        MAXIMUM_RESULT_WAIT = 120
+
+        # How often the wait says what it's waiting for, so CI sees output.
+        RESULT_WAIT_PROGRESS_INTERVAL = 30
+
         # A worker acknowledges a test before it records the result, so the queue can read as
-        # exhausted while a result is still on its way. Waits, within what's left of the report
-        # timeout (at least MINIMUM_RESULT_WAIT), until every acknowledged test has recorded its
-        # result. Returns the tests still awaiting one (empty when all were recorded).
-        def wait_for_recorded_results(poll_interval: 0.1)
+        # exhausted while a result is still on its way. Waits until every acknowledged test has
+        # recorded its result: within what's left of the report timeout, but at least
+        # MINIMUM_RESULT_WAIT and at most MAXIMUM_RESULT_WAIT. Yields (awaiting, seconds_left)
+        # every progress_interval seconds while it waits. Returns the tests still awaiting a
+        # result (empty when all were recorded).
+        def wait_for_recorded_results(poll_interval: 0.1, progress_interval: RESULT_WAIT_PROGRESS_INTERVAL)
           floor = [MINIMUM_RESULT_WAIT, config.report_timeout].min
           time_left = [@time_left || config.report_timeout, floor].max
+          time_left = [time_left, MAXIMUM_RESULT_WAIT].min
+          next_progress = progress_interval
+          waited = 0
           loop do
             awaiting = build.awaiting_results
             return awaiting if awaiting.empty? || time_left <= 0
 
+            if block_given? && waited >= next_progress
+              yield awaiting, time_left
+              next_progress += progress_interval
+            end
+
             sleep poll_interval
             time_left -= poll_interval
+            waited += poll_interval
           end
         end
 

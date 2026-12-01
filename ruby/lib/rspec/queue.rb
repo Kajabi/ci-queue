@@ -353,7 +353,10 @@ module RSpec
           abort! queue_vanished_message("the master worker record is gone")
         end
 
-        awaiting = supervisor.wait_for_recorded_results
+        awaiting = supervisor.wait_for_recorded_results do |pending, seconds_left|
+          puts "Waiting for #{pending.size} acknowledged tests to record a result " \
+            "(#{seconds_left.round}s left): #{pending.sort.first(5).join(', ')}#{pending.size > 5 ? ', ...' : ''}"
+        end
         unless awaiting.empty?
           step(red("#{awaiting.size} acknowledged tests never recorded a result"), collapsed: false)
           puts awaiting.sort

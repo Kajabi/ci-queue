@@ -58,6 +58,33 @@ class CI::Queue::Redis::SupervisorTest < Minitest::Test
     assert_equal ['a_spec.rb[1:1]'], supervisor.wait_for_recorded_results
   end
 
+  def test_wait_for_recorded_results_stops_at_the_maximum_wait
+    @redis.sadd('build:42:awaiting-results', 'a_spec.rb[1:1]')
+    @supervisor.instance_variable_set(:@time_left, 1000)
+    sleeps = 0.0
+    @supervisor.stub(:sleep, ->(seconds) { sleeps += seconds }) do
+      assert_equal ['a_spec.rb[1:1]'], @supervisor.wait_for_recorded_results(poll_interval: 1)
+    end
+
+    assert_equal CI::Queue::Redis::Supervisor::MAXIMUM_RESULT_WAIT, sleeps
+  end
+
+  def test_wait_for_recorded_results_reports_progress_while_waiting
+    @redis.sadd('build:42:awaiting-results', 'a_spec.rb[1:1]')
+    @supervisor.instance_variable_set(:@time_left, 1000)
+    progress = []
+    @supervisor.stub(:sleep, ->(_seconds) {}) do
+      @supervisor.wait_for_recorded_results(poll_interval: 1) do |awaiting, seconds_left|
+        progress << [awaiting, seconds_left]
+      end
+    end
+
+    expected_reports = CI::Queue::Redis::Supervisor::MAXIMUM_RESULT_WAIT /
+      CI::Queue::Redis::Supervisor::RESULT_WAIT_PROGRESS_INTERVAL - 1
+    assert_equal expected_reports, progress.size
+    assert_equal [['a_spec.rb[1:1]'], 90], progress.first
+  end
+
   def test_num_workers
     assert_equal 0, @supervisor.workers_count
     worker(1)
