@@ -181,6 +181,7 @@ module Integration
           '--build', '1',
           '--report',
           '--timeout', '5',
+          '--result-wait-timeout', '60',
           chdir: 'test/fixtures/',
         )
       end

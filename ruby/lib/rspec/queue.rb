@@ -169,6 +169,16 @@ module RSpec
         end
 
         help = <<~EOS
+          With --report, the most time to wait for tests that were acknowledged but whose result
+          isn't recorded yet, in seconds. Past it, those tests are listed and the report fails.
+          Raise it if a wrapper retries tests before recording their result. Defaults to 120.
+        EOS
+        parser.separator ""
+        parser.on('--result-wait-timeout SECONDS', *help) do |seconds|
+          queue_config.result_wait_timeout = Float(seconds)
+        end
+
+        help = <<~EOS
           Defines how long the test report remain after the test run, in seconds.
           Defaults to 28,800 (8 hours)
         EOS
@@ -353,7 +363,10 @@ module RSpec
           abort! queue_vanished_message("the master worker record is gone")
         end
 
-        awaiting = supervisor.wait_for_recorded_results
+        awaiting = supervisor.wait_for_recorded_results do |pending, seconds_left|
+          puts "Waiting for #{pending.size} acknowledged tests to record a result " \
+            "(#{seconds_left.round}s left): #{pending.sort.first(5).join(', ')}#{pending.size > 5 ? ', ...' : ''}"
+        end
         unless awaiting.empty?
           step(red("#{awaiting.size} acknowledged tests never recorded a result"), collapsed: false)
           puts awaiting.sort

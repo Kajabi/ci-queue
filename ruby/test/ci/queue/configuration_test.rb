@@ -143,6 +143,11 @@ module CI::Queue
       assert_equal 45, config.report_timeout
     end
 
+    def test_result_wait_timeout_defaults_to_120_seconds
+      assert_equal 120, Configuration.new.result_wait_timeout
+      assert_equal 300, Configuration.new(result_wait_timeout: 300).result_wait_timeout
+    end
+
     def test_watchdog_timeout_disabled_by_default
       config = Configuration.new
 
