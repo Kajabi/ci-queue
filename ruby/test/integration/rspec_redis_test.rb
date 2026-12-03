@@ -484,7 +484,46 @@ module Integration
       end
 
       assert_includes normalize(out), '1 acknowledged tests never recorded a result'
-      assert_includes out, 'a_spec.rb[1:1]'
+      assert_includes out, "a_spec.rb[1:1]\n  acknowledged by worker unknown\n  no worker noted it"
+    end
+
+    def test_worker_and_report_say_which_acknowledged_result_was_never_recorded
+      worker_out, _err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', '1',
+          '--worker', '3',
+          '--timeout', '10',
+          chdir: 'test/fixtures/unreported_result/',
+        )
+      end
+
+      id = './spec/unreported_result_spec.rb[1:1]'
+      assert_includes worker_out, "ci-queue: #{id} was acknowledged but its result was not recorded " \
+        '(worker 3, status :passed, exception none, reported to RSpec 1x, 1x as this instance, wants_to_quit false)'
+      assert_equal [id], @redis.smembers('build:1:awaiting-results')
+
+      out, _err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--build', '1',
+          '--report',
+          '--timeout', '1',
+          '--result-wait-timeout', '1',
+          chdir: 'test/fixtures/unreported_result/',
+        )
+        assert_equal 1, $?.exitstatus
+      end
+
+      output = normalize(out)
+      assert_includes output, '1 acknowledged tests never recorded a result'
+      assert_includes output, "#{id}\n  acknowledged by worker 3\n  that worker noted: worker 3, status :passed"
+      assert_includes output, 'A rerun normally passes.'
     end
 
     def test_world_wants_to_quit

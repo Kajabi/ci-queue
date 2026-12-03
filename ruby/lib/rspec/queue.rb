@@ -369,8 +369,15 @@ module RSpec
         end
         unless awaiting.empty?
           step(red("#{awaiting.size} acknowledged tests never recorded a result"), collapsed: false)
-          puts awaiting.sort
-          puts "A worker likely died after acknowledging them; this run cannot be certified as passing."
+          owners = supervisor.build.acknowledged_by(awaiting)
+          notes = supervisor.build.unreported_results
+          awaiting.sort.each do |id|
+            puts id
+            puts "  acknowledged by worker #{owners[id] || 'unknown'}"
+            puts notes[id] ? "  that worker noted: #{notes[id]}" : "  no worker noted it (the worker may have stopped before it could)"
+          end
+          puts "A worker acknowledged these tests but their results never reached the queue, " \
+            "so this run cannot be certified as passing. A rerun normally passes."
           return 1
         end
 
@@ -494,6 +501,7 @@ module RSpec
             queue.poll do |example|
               watchdog.phase!("running #{example.id}")
               success &= example.run(QueueReporter.new(reporter, queue, example))
+              note_unreported_result(queue, reporter, example.example)
               watchdog.phase!("reserving the next example after #{example.id}")
               break if @world.wants_to_quit
             end
@@ -508,6 +516,27 @@ module RSpec
       end
 
       private
+
+      # A test this worker acknowledged stays in the build's awaiting-results set until
+      # BuildStatusRecorder records its result, and --report fails the run if it never leaves.
+      # When it's still there after the example returns, say what this worker saw, here and in
+      # the build for --report. Changes no result.
+      def note_unreported_result(queue, reporter, example)
+        return unless example.ci_queue_awaiting_result?
+
+        reported = reporter.examples.select { |e| e.id == example.id }
+        detail = [
+          "worker #{RSpec::Queue.config.worker_id}",
+          "status #{example.execution_result.status.inspect}",
+          "exception #{example.exception ? example.exception.class : 'none'}",
+          "reported to RSpec #{reported.size}x, #{reported.count { |e| e.equal?(example) }}x as this instance",
+          "wants_to_quit #{@world.wants_to_quit.inspect}",
+        ].join(', ')
+        puts "ci-queue: #{example.id} was acknowledged but its result was not recorded (#{detail})"
+        queue.build.record_unreported_result(example.id, detail)
+      rescue StandardError => error
+        puts "ci-queue: could not note the unreported result of #{example.id}: #{error.class}: #{error.message}"
+      end
 
       def ordering_seed
         if RSpec::Queue.config.seed
