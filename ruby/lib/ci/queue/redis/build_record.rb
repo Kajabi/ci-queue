@@ -93,6 +93,31 @@ module CI
           redis.smembers(key('awaiting-results'))
         end
 
+        def awaiting_result?(id)
+          redis.sismember(key('awaiting-results'), id.b)
+        end
+
+        # The worker that acknowledged each test, for tests acknowledged with await_result.
+        def acknowledged_by(ids)
+          return {} if ids.empty?
+
+          ids.zip(redis.hmget(key('acknowledged-by'), *ids.map(&:b))).to_h
+        end
+
+        # A worker notes a test it acknowledged but whose result it didn't record, with what it
+        # knows about why, so --report can show it next to the test.
+        def record_unreported_result(id, detail)
+          redis.pipelined do |pipeline|
+            pipeline.hset(key('unreported-results'), id.b, detail.to_s.b)
+            pipeline.expire(key('unreported-results'), config.redis_ttl)
+          end
+          nil
+        end
+
+        def unreported_results
+          redis.hgetall(key('unreported-results'))
+        end
+
         def record_flaky(id, stats: nil)
           redis.pipelined do |pipeline|
             pipeline.sadd?(

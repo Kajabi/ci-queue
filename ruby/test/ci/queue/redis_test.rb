@@ -206,6 +206,42 @@ class CI::Queue::RedisTest < Minitest::Test
     assert_predicate @queue, :exhausted?
   end
 
+  def test_acknowledge_awaiting_a_result_records_the_worker
+    queue = worker(7)
+    acknowledged = nil
+    queue.poll do |test|
+      acknowledged = test.id
+      queue.acknowledge(test, await_result: true)
+      break
+    end
+
+    assert_includes @redis.smembers('build:42:awaiting-results'), acknowledged
+    assert_equal({ acknowledged => '7' }, queue.build.acknowledged_by([acknowledged]))
+  end
+
+  def test_awaiting_result_until_the_result_is_reported
+    queue = worker(7)
+    acknowledged = nil
+    queue.poll do |test|
+      acknowledged = test.id
+      queue.acknowledge(test, await_result: true)
+      break
+    end
+
+    assert queue.build.awaiting_result?(acknowledged)
+    queue.build.record_result_reported(acknowledged)
+    refute queue.build.awaiting_result?(acknowledged)
+  end
+
+  def test_acknowledge_without_awaiting_a_result_records_no_worker
+    @queue.poll do |test|
+      @queue.acknowledge(test)
+      break
+    end
+
+    assert_equal 0, @redis.hlen('build:42:acknowledged-by')
+  end
+
   def test_workers_register
     assert_equal 1, @redis.scard(('build:42:workers'))
     worker(2)

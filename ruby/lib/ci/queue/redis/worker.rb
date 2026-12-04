@@ -103,11 +103,15 @@ module CI
           test_key = test.id
           raise_on_mismatching_test(test_key)
           keys = [key('running'), key('processed'), key('owners')]
-          keys << key('awaiting-results') if await_result
+          argv = [test_key, config.redis_ttl]
+          if await_result
+            keys += [key('awaiting-results'), key('acknowledged-by')]
+            argv << worker_id.to_s
+          end
           eval_script(
             :acknowledge,
             keys: keys,
-            argv: [test_key, config.redis_ttl],
+            argv: argv,
           ) == 1
         end
 

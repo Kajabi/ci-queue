@@ -12,6 +12,12 @@ class CI::Queue::StaticTest < Minitest::Test
     refute queue.expired?
   end
 
+  def test_build_trusts_the_worker_flag_for_an_unreported_result
+    build = build_queue.build
+    assert build.awaiting_result?('ATest#test_foo')
+    assert_nil build.record_unreported_result('ATest#test_foo', 'worker 1')
+  end
+
   private
 
   def build_queue
