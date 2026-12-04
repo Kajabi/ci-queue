@@ -5,6 +5,7 @@ require 'rspec/core'
 require 'ci/queue'
 require 'rspec/queue/build_status_recorder'
 require 'rspec/queue/order_recorder'
+require 'rspec/queue/watchdog'
 
 module RSpec
   module Queue
@@ -158,6 +159,26 @@ module RSpec
         end
 
         help = <<~EOS
+          Abort this worker with a stack dump if no example starts or finishes for SECONDS.
+          Set it below your CI provider's no-output timeout so the dump lands in the job log.
+          Disabled by default.
+        EOS
+        parser.separator ""
+        parser.on('--watchdog SECONDS', *help) do |seconds|
+          queue_config.watchdog_timeout = Float(seconds)
+        end
+
+        help = <<~EOS
+          With --report, the most time to wait for tests that were acknowledged but whose result
+          isn't recorded yet, in seconds. Past it, those tests are listed and the report fails.
+          Raise it if a wrapper retries tests before recording their result. Defaults to 120.
+        EOS
+        parser.separator ""
+        parser.on('--result-wait-timeout SECONDS', *help) do |seconds|
+          queue_config.result_wait_timeout = Float(seconds)
+        end
+
+        help = <<~EOS
           Defines how long the test report remain after the test run, in seconds.
           Defaults to 28,800 (8 hours)
         EOS
@@ -177,6 +198,15 @@ module RSpec
     RSpec::Core::Parser.prepend(ParserExtension)
 
     module ExampleExtension
+      # True once this worker acknowledged the example and until its result is recorded.
+      def ci_queue_awaiting_result?
+        !!@ci_queue_awaiting_result
+      end
+
+      def ci_queue_result_reported!
+        @ci_queue_awaiting_result = nil
+      end
+
       protected
 
       def mark_as_requeued!(reporter)
@@ -184,6 +214,7 @@ module RSpec
         # The DUP inherits instance variables from the original, but we need
         # this DUP to go through the normal finish flow to get proper metadata.
         @ci_queue_requeued = nil
+        @ci_queue_awaiting_result = nil
 
         @metadata = @metadata.dup # Avoid mutating the @metadata hash of the original Example instance
         @metadata[:execution_result] = execution_result.dup
@@ -230,9 +261,13 @@ module RSpec
             reporter.cancel_run!
             dup.mark_as_requeued!(reporter)
             return true
-          elsif reporter.acknowledge || !@exception
+          elsif (acknowledged = reporter.acknowledge) || !@exception
             # If the test was already acknowledged by another worker (we timed out)
             # Then we only record it if it is successful.
+            # The acknowledgement listed it as awaiting a result; BuildStatusRecorder clears that
+            # once the result is recorded. That can come later: a wrapper such as Datadog's can
+            # acknowledge in its traced attempt and report only in a later finish(acknowledge: false).
+            @ci_queue_awaiting_result = true if acknowledged
             super(reporter)
           else
             reporter.cancel_run!
@@ -328,6 +363,24 @@ module RSpec
           abort! queue_vanished_message("the master worker record is gone")
         end
 
+        awaiting = supervisor.wait_for_recorded_results do |pending, seconds_left|
+          puts "Waiting for #{pending.size} acknowledged tests to record a result " \
+            "(#{seconds_left.round}s left): #{pending.sort.first(5).join(', ')}#{pending.size > 5 ? ', ...' : ''}"
+        end
+        unless awaiting.empty?
+          step(red("#{awaiting.size} acknowledged tests never recorded a result"), collapsed: false)
+          owners = supervisor.build.acknowledged_by(awaiting)
+          notes = supervisor.build.unreported_results
+          awaiting.sort.each do |id|
+            puts id
+            puts "  acknowledged by worker #{owners[id] || 'unknown'}"
+            puts notes[id] ? "  that worker noted: #{notes[id]}" : "  no worker noted it (the worker may have stopped before it could)"
+          end
+          puts "A worker acknowledged these tests but their results never reached the queue, " \
+            "so this run cannot be certified as passing. A rerun normally passes."
+          return 1
+        end
+
         # TODO: better reporting
         errors = supervisor.build.error_reports.sort_by(&:first).map(&:last)
         if errors.empty?
@@ -393,7 +446,7 @@ module RSpec
       end
 
       def acknowledge
-        @queue.acknowledge(@example)
+        @queue.acknowledge(@example, await_result: true)
       end
     end
 
@@ -417,6 +470,8 @@ module RSpec
         end
 
         queue = CI::Queue.from_uri(queue_url, RSpec::Queue.config)
+        watchdog = Watchdog.build(RSpec::Queue.config)
+        watchdog.phase!('connecting to the queue')
 
         if queue.retrying?
           retry_queue = queue.retry_queue
@@ -429,28 +484,62 @@ module RSpec
         end
 
         BuildStatusRecorder.build = queue.build
+        watchdog.phase!('populating the queue')
         queue.populate(examples, random: ordering_seed, &:id)
         examples_count = examples.size # TODO: figure out which stub value would be best
         success = true
+        watchdog.phase!('starting the reporter')
         @configuration.reporter.report(examples_count) do |reporter|
           @configuration.add_formatter(BuildStatusRecorder)
           FileUtils.mkdir_p('log')
           @configuration.add_formatter(OrderRecorder, open('log/test_order.log', 'w+'))
 
+          watchdog.phase!('before(:suite) hooks')
           @configuration.with_suite_hooks do
             break if @world.wants_to_quit
+            watchdog.phase!('waiting for the first example')
             queue.poll do |example|
+              watchdog.phase!("running #{example.id}")
               success &= example.run(QueueReporter.new(reporter, queue, example))
+              note_unreported_result(queue, reporter, example.example)
+              watchdog.phase!("reserving the next example after #{example.id}")
               break if @world.wants_to_quit
             end
+            watchdog.phase!('after(:suite) hooks')
           end
+          watchdog.phase!('finishing the reporter')
         end
+        watchdog.phase!('exiting (at_exit hooks)')
 
         return 0 if @world.non_example_failure
         success ? 0 : @configuration.failure_exit_code
       end
 
       private
+
+      # A test this worker acknowledged stays in the build's awaiting-results set until
+      # BuildStatusRecorder records its result, and --report fails the run if it never leaves.
+      # When it's still there after the example returns, say what this worker saw, here and in
+      # the build for --report. Changes no result. The in-memory flag is only cleared on the
+      # instance the recorder was handed, so Redis decides: a result reported on a copy of the
+      # example has already left the set and isn't noted.
+      def note_unreported_result(queue, reporter, example)
+        return unless example.ci_queue_awaiting_result?
+        return unless queue.build.awaiting_result?(example.id)
+
+        reported = reporter.examples.select { |e| e.id == example.id }
+        detail = [
+          "worker #{RSpec::Queue.config.worker_id}",
+          "status #{example.execution_result.status.inspect}",
+          "exception #{example.exception ? example.exception.class : 'none'}",
+          "reported to RSpec #{reported.size}x, #{reported.count { |e| e.equal?(example) }}x as this instance",
+          "wants_to_quit #{@world.wants_to_quit.inspect}",
+        ].join(', ')
+        puts "ci-queue: #{example.id} was acknowledged but its result was not recorded (#{detail})"
+        queue.build.record_unreported_result(example.id, detail)
+      rescue StandardError => error
+        puts "ci-queue: could not note the unreported result of #{example.id}: #{error.class}: #{error.message}"
+      end
 
       def ordering_seed
         if RSpec::Queue.config.seed
