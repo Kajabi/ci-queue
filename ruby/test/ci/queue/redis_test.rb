@@ -233,6 +233,17 @@ class CI::Queue::RedisTest < Minitest::Test
     refute queue.build.awaiting_result?(acknowledged)
   end
 
+  def test_reporting_a_result_forgets_which_worker_acknowledged_it
+    queue = worker(7)
+    queue.poll do |test|
+      queue.acknowledge(test, await_result: true)
+      queue.build.record_result_reported(test.id)
+    end
+
+    assert_equal 0, @redis.hlen('build:42:acknowledged-by')
+    assert_equal 0, @redis.scard('build:42:awaiting-results')
+  end
+
   def test_acknowledge_without_awaiting_a_result_records_no_worker
     @queue.poll do |test|
       @queue.acknowledge(test)

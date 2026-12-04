@@ -83,9 +83,14 @@ module CI
         end
 
         # Call after the test's result is recorded: a supervisor reads the results once this set
-        # is empty (see Worker#acknowledge's await_result).
+        # is empty (see Worker#acknowledge's await_result). The acknowledging worker is only needed
+        # while the result is outstanding, so drop it too: the hash would otherwise hold every test
+        # in the build until the TTL.
         def record_result_reported(id)
-          redis.srem(key('awaiting-results'), id.b)
+          redis.pipelined do |pipeline|
+            pipeline.srem(key('awaiting-results'), id.b)
+            pipeline.hdel(key('acknowledged-by'), id.b)
+          end
           nil
         end
 
