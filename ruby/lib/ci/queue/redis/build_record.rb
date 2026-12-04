@@ -93,6 +93,10 @@ module CI
           redis.smembers(key('awaiting-results'))
         end
 
+        def awaiting_result?(id)
+          redis.sismember(key('awaiting-results'), id.b)
+        end
+
         # The worker that acknowledged each test, for tests acknowledged with await_result.
         def acknowledged_by(ids)
           return {} if ids.empty?

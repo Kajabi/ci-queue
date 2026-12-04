@@ -526,6 +526,25 @@ module Integration
       assert_includes output, 'A rerun normally passes.'
     end
 
+    def test_worker_does_not_note_a_result_recorded_from_a_copy_of_the_example
+      worker_out, _err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', '1',
+          '--worker', '3',
+          '--timeout', '10',
+          chdir: 'test/fixtures/result_reported_elsewhere/',
+        )
+      end
+
+      refute_includes worker_out, 'was acknowledged but its result was not recorded'
+      assert_equal [], @redis.smembers('build:1:awaiting-results')
+      assert_equal({}, @redis.hgetall('build:1:unreported-results'))
+    end
+
     def test_world_wants_to_quit
       out, err = capture_subprocess_io do
         system(

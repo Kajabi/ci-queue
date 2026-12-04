@@ -520,9 +520,12 @@ module RSpec
       # A test this worker acknowledged stays in the build's awaiting-results set until
       # BuildStatusRecorder records its result, and --report fails the run if it never leaves.
       # When it's still there after the example returns, say what this worker saw, here and in
-      # the build for --report. Changes no result.
+      # the build for --report. Changes no result. The in-memory flag is only cleared on the
+      # instance the recorder was handed, so Redis decides: a result reported on a copy of the
+      # example has already left the set and isn't noted.
       def note_unreported_result(queue, reporter, example)
         return unless example.ci_queue_awaiting_result?
+        return unless queue.build.awaiting_result?(example.id)
 
         reported = reporter.examples.select { |e| e.id == example.id }
         detail = [
