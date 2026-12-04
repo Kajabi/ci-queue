@@ -34,6 +34,13 @@ module CI
         []
       end
 
+      # No shared record here, so the worker's own flag is all there is to go on.
+      def awaiting_result?(_id)
+        true
+      end
+
+      def record_unreported_result(id, detail); end
+
       def fetch_stats(stat_names)
         stat_names.zip(stats.values_at(*stat_names).map(&:to_f))
       end
