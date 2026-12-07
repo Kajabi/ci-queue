@@ -58,6 +58,9 @@ end
 
 redis.call('hincrby', requeues_count_key, '___total___', 1)
 redis.call('hincrby', requeues_count_key, entry, 1)
+if ttl and ttl > 0 then
+  redis.call('expire', requeues_count_key, ttl)
+end
 
 redis.call('hdel', error_reports_key, entry)
 
@@ -65,6 +68,9 @@ insert_with_offset(queue_key, entry, offset)
 
 redis.call('hset', requeued_by_key, entry, worker_queue_key)
 if ttl and ttl > 0 then
+  -- The queue key is deleted when its last entry is popped, so a requeue onto
+  -- an empty queue creates it again with no expiry.
+  redis.call('expire', queue_key, ttl)
   redis.call('expire', requeued_by_key, ttl)
 end
 

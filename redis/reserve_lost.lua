@@ -7,6 +7,7 @@ local lease_counter_key = KEYS[6]
 
 local current_time = ARGV[1]
 local timeout = ARGV[2]
+local ttl = tonumber(ARGV[3])
 
 local lost_tests = redis.call('zrangebyscore', zset_key, 0, current_time - timeout)
 for _, test in ipairs(lost_tests) do
@@ -16,6 +17,15 @@ for _, test in ipairs(lost_tests) do
     redis.call('lpush', worker_queue_key, test)
     redis.call('hset', owners_key, test, worker_queue_key)
     redis.call('hset', leases_key, test, lease)
+
+    if ttl and ttl > 0 then
+      redis.call('expire', zset_key, ttl)
+      redis.call('expire', worker_queue_key, ttl)
+      redis.call('expire', owners_key, ttl)
+      redis.call('expire', leases_key, ttl)
+      redis.call('expire', lease_counter_key, ttl)
+    end
+
     return {test, tostring(lease)}
   else
     -- Test is already processed but still in running (stale). This can happen when

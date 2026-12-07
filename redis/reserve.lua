@@ -10,6 +10,7 @@ local lease_counter_key = KEYS[9]
 
 local current_time = ARGV[1]
 local defer_offset = tonumber(ARGV[2]) or 0
+local ttl = tonumber(ARGV[3])
 local max_skip_attempts = 4
 
 -- Inserts `entry` behind the `offset` + 1 entries nearest the tail, the end RPOP reserves
@@ -38,6 +39,17 @@ local function claim_test(test)
   redis.call('lpush', worker_queue_key, test)
   redis.call('hset', owners_key, test, worker_queue_key)
   redis.call('hset', leases_key, test, lease)
+
+  -- Expire at write time, so no key outlives a worker that is killed, cancelled
+  -- or loses its Redis connection before it reaches the end of its poll loop.
+  if ttl and ttl > 0 then
+    redis.call('expire', zset_key, ttl)
+    redis.call('expire', worker_queue_key, ttl)
+    redis.call('expire', owners_key, ttl)
+    redis.call('expire', leases_key, ttl)
+    redis.call('expire', lease_counter_key, ttl)
+  end
+
   return {test, tostring(lease)}
 end
 
@@ -56,6 +68,9 @@ for attempt = 1, max_skip_attempts do
     end
 
     insert_with_offset(queue_key, test, defer_offset)
+    if ttl and ttl > 0 then
+      redis.call('expire', queue_key, ttl) -- popping the last entry deleted the key
+    end
 
     -- If this worker only finds its own requeued tests, defer once by returning nil,
     -- then allow pickup on a subsequent reserve attempt.

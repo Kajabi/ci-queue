@@ -110,6 +110,27 @@ module Integration
       assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
     end
 
+    def test_every_build_key_expires
+      system(
+        @exe,
+        '--queue', @redis_url,
+        '--seed', '123',
+        '--build', 'rspec-ttl',
+        '--worker', '1',
+        '--timeout', '1',
+        '--max-requeues', '1',
+        '--requeue-tolerance', '1',
+        chdir: 'test/fixtures/',
+        out: File::NULL,
+        err: File::NULL,
+      )
+
+      keys = @redis.keys('build:rspec-ttl:*')
+      refute_empty keys
+      without_expiry = keys.select { |key| @redis.ttl(key) < 0 }
+      assert_empty without_expiry, "These keys have no expiry: #{without_expiry.sort.join(', ')}"
+    end
+
     def test_redis_runner
       out, err = capture_subprocess_io do
         system(

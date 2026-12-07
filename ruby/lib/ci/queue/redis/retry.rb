@@ -36,7 +36,11 @@ module CI
           @progress += 1
           return @progress unless pipeline
           test_id = CI::Queue::QueueEntry.test_id(entry)
-          pipeline.sadd(key('processed'), test_id)
+          added = pipeline.sadd(key('processed'), test_id)
+          # Inside BuildRecord#record_success's transaction the results are read
+          # by position, so the expiry is queued there, after them.
+          pipeline.expire(key('processed'), config.redis_ttl) if pipeline.equal?(redis)
+          added
         end
 
         private
