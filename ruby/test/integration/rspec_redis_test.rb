@@ -85,6 +85,78 @@ module Integration
       assert_match(/No errors found/, normalize(out))
     end
 
+    def test_pending_and_skipped_examples_are_acknowledged
+      build_id = 'rspec-pending'
+      out, err = capture_subprocess_io do
+        system(
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', build_id,
+          '--worker', '1',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          chdir: 'test/fixtures/pending_suite/',
+        )
+        assert_equal 0, $?.exitstatus
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+      # An unacknowledged example is handed out again after every timeout, so the count would keep growing.
+      assert_match(/4 examples, 0 failures, 3 pending/, normalize(out))
+      assert_equal 0, @redis.zcard("build:#{build_id}:running")
+      assert_equal 4, @redis.scard("build:#{build_id}:processed")
+      assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
+    end
+
+    def test_requeue_with_a_wrapper_that_finishes_the_example_again
+      build_id = 'rspec-second-finish'
+      shim = File.expand_path('../../fixtures/second_finish_suite/second_finish.rb', __FILE__)
+      out, _err = capture_subprocess_io do
+        system(
+          { 'RUBYOPT' => [ENV['RUBYOPT'], "-r#{shim}"].compact.join(' ') },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', build_id,
+          '--worker', '1',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          chdir: 'test/fixtures/second_finish_suite/',
+        )
+        assert_equal 0, $?.exitstatus
+      end
+
+      assert_match(/0 failures/, normalize(out))
+      assert_equal '1', @redis.hget("build:#{build_id}:requeues-count", '___total___')
+      assert_equal 0, @redis.zcard("build:#{build_id}:running")
+      assert_equal 3, @redis.scard("build:#{build_id}:processed")
+      assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
+    end
+
+    def test_every_build_key_expires
+      system(
+        @exe,
+        '--queue', @redis_url,
+        '--seed', '123',
+        '--build', 'rspec-ttl',
+        '--worker', '1',
+        '--timeout', '1',
+        '--max-requeues', '1',
+        '--requeue-tolerance', '1',
+        chdir: 'test/fixtures/',
+        out: File::NULL,
+        err: File::NULL,
+      )
+
+      keys = @redis.keys('build:rspec-ttl:*')
+      refute_empty keys
+      without_expiry = keys.select { |key| @redis.ttl(key) < 0 }
+      assert_empty without_expiry, "These keys have no expiry: #{without_expiry.sort.join(', ')}"
+    end
+
     def test_redis_runner
       out, err = capture_subprocess_io do
         system(
@@ -377,6 +449,52 @@ module Integration
 
       assert_equal expected_output, normalize(out)
       assert_equal 0, $?.exitstatus
+    end
+
+    def test_watchdog_aborts_a_stuck_worker
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      _out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '--watchdog', '1',
+          chdir: 'test/fixtures/watchdog',
+        )
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_equal 43, $?.exitstatus
+      assert_includes err, '[ci-queue watchdog] no activity for'
+      assert_includes err, 'running ./spec/stuck_spec.rb[1:1]'
+      assert_match(/stuck_spec\.rb:\d+/, err)
+      assert_operator elapsed, :<, 20
+    end
+
+    def test_watchdog_survives_into_at_exit
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      _out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'BUILDKITE_COMMIT' => 'aaaaaaaaaaaaa' },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '--watchdog', '1',
+          chdir: 'test/fixtures/watchdog_at_exit',
+        )
+      end
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+
+      assert_equal 43, $?.exitstatus
+      assert_includes err, 'exiting (at_exit hooks)'
+      assert_operator elapsed, :<, 20
     end
 
     def test_report

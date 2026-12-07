@@ -101,6 +101,30 @@ class CI::Queue::RedisTest < Minitest::Test
     assert_equal retry_test_order, retry_test_order
   end
 
+  def test_retry_queue_sets_an_expiry_on_processed
+    @queue.poll { |test| @queue.build.record_error(test.queue_entry, 'Failed') }
+    processed_key = @redis.keys('build:*:processed').fetch(0)
+    retry_queue = @queue.retry_queue
+    populate(retry_queue)
+
+    # A retry that starts after `processed` has gone recreates it with a bare SADD.
+    @redis.del(processed_key)
+    first = true
+    retry_queue.poll do |test|
+      if first
+        retry_queue.build.record_success(test.queue_entry)
+        assert_operator @redis.ttl(processed_key), :>, 0, 'record_success left processed without an expiry'
+        @redis.del(processed_key)
+        first = false
+      else
+        retry_queue.acknowledge(test.queue_entry)
+      end
+    end
+
+    refute first
+    assert_operator @redis.ttl(processed_key), :>, 0, 'acknowledge left processed without an expiry'
+  end
+
   def test_retry_queue_preserves_full_entries_with_file_paths
     # Use stream_populate with file-path entries (as in preresolved mode),
     # then verify retry_queue preserves the full entry including the file path.

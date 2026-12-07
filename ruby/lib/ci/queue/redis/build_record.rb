@@ -53,7 +53,10 @@ module CI
         end
 
         def record_warning(type, attributes)
-          redis.rpush(key('warnings'), Marshal.dump([type, attributes]))
+          redis.pipelined do |pipeline|
+            pipeline.rpush(key('warnings'), Marshal.dump([type, attributes]))
+            pipeline.expire(key('warnings'), config.redis_ttl)
+          end
         end
 
         def record_error(entry, payload, stat_delta: nil)
@@ -77,6 +80,9 @@ module CI
             transaction.hdel(key('error-reports'), entry)
             transaction.hget(key('requeues-count'), entry)
             transaction.hget(key('error-report-deltas'), entry)
+            # Last, so the results above keep their positions. The retry queue's
+            # acknowledge is a bare SADD and sets no expiry of its own.
+            transaction.expire(key('processed'), config.redis_ttl)
           end
           # When we're replacing a failure, subtract the (single) acknowledging worker's stat contribution
           if error_reports_deleted_count.to_i > 0 && delta_json

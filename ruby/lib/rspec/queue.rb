@@ -6,6 +6,7 @@ require 'ci/queue'
 require 'rspec/queue/build_status_recorder'
 require 'rspec/queue/order_recorder'
 require 'rspec/queue/error_report'
+require 'rspec/queue/watchdog'
 
 module RSpec
   module Queue
@@ -168,6 +169,16 @@ module RSpec
         end
 
         help = <<~EOS
+          Abort this worker with a stack dump if no example starts or finishes for SECONDS.
+          Set it below your CI provider's no-output timeout so the dump lands in the job log.
+          Disabled by default.
+        EOS
+        parser.separator ""
+        parser.on('--watchdog SECONDS', *help) do |seconds|
+          queue_config.watchdog_timeout = Float(seconds)
+        end
+
+        help = <<~EOS
           Defines how long the test report remain after the test run, in seconds.
           Defaults to 28,800 (8 hours)
         EOS
@@ -190,9 +201,12 @@ module RSpec
       protected
 
       def mark_as_requeued!(reporter)
+        # This copy only exists to show the failed attempt; it must go through the normal finish.
+        @ci_queue_requeued = nil
+
         @metadata = @metadata.dup # Avoid mutating the @metadata hash of the original Example instance
         @metadata[:execution_result] = execution_result.dup
-
+        @metadata[:ci_queue_requeued] = true # BuildStatusRecorder#example_pending must not acknowledge this copy
 
         failure_notification = RSpec::Core::Notifications::FailedExampleNotification.new(self)
         execution_result.exception = @exception
@@ -225,6 +239,7 @@ module RSpec
       def finish(reporter, acknowledge: true)
         if acknowledge && reporter.respond_to?(:requeue)
           if @exception && CI::Queue.requeueable?(@exception) && reporter.requeue
+            @ci_queue_requeued = true
             reporter.report_requeue!
             reporter.cancel_run!
             dup.mark_as_requeued!(reporter)
@@ -236,6 +251,12 @@ module RSpec
           else
             reporter.report_success!
           end
+        elsif @ci_queue_requeued
+          # A wrapper such as datadog-ci's RSpec integration reports the example once more with
+          # `finish(reporter, acknowledge: false)` after its own retries. If this attempt was
+          # requeued, it is no longer reserved and its failure must not be recorded: the next
+          # attempt owns the result.
+          return true
         end
 
         super(reporter)
@@ -243,6 +264,7 @@ module RSpec
 
       def reset!
         @exception = nil
+        @ci_queue_requeued = nil
         @metadata[:execution_result] = RSpec::Core::Example::ExecutionResult.new
       end
     end
@@ -297,14 +319,32 @@ module RSpec
 
         step("Waiting for workers to complete")
 
-        unless supervisor.wait_for_workers
-          unless supervisor.queue_initialized?
-            abort! "No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?"
+        begin
+          unless supervisor.wait_for_workers
+            unless supervisor.queue_initialized?
+              abort! "No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?"
+            end
+
+            unless supervisor.exhausted?
+              abort! "#{supervisor.size} tests weren't run."
+            end
           end
 
-          unless supervisor.exhausted?
-            abort! "#{supervisor.size} tests weren't run."
+          # An evicted or expired queue reads the same as a completed one: it is
+          # exhausted and its error reports are empty. Refuse to report a result
+          # for a build whose bookkeeping is gone.
+          total = supervisor.total
+          progress = supervisor.build.progress
+
+          if total.zero?
+            abort! queue_vanished_message("`total` is 0 -- the queue is empty or was never populated")
           end
+
+          if progress <= 0
+            abort! queue_vanished_message("no test progress was recorded (total=#{total}, progress=#{progress})")
+          end
+        rescue CI::Queue::Redis::LostMaster
+          abort! queue_vanished_message("the leader's record is gone")
         end
 
         errors = supervisor.build.error_reports.sort_by(&:first).map do |_, error_data|
@@ -363,6 +403,13 @@ module RSpec
       private
 
       attr_reader :configuration
+
+      def queue_vanished_message(detail)
+        "Refusing to report a result: #{detail}.\n" \
+          "The queue's Redis keys are missing, so this run cannot be certified as passing. " \
+          "This is not a test failure -- it usually means the keys were evicted (check the " \
+          "ci-queue Redis memory usage) or the build ran longer than CI_QUEUE_REDIS_TTL."
+      end
 
       def setup(options, out, err)
         @options       = options
@@ -476,6 +523,8 @@ module RSpec
         end
 
         queue = CI::Queue.from_uri(queue_url, RSpec::Queue.config)
+        watchdog = Watchdog.build(RSpec::Queue.config)
+        watchdog.phase!('connecting to the queue')
 
         if queue.retrying?
           retry_queue = queue.retry_queue
@@ -488,22 +537,31 @@ module RSpec
         end
 
         BuildStatusRecorder.build = queue.build
+        watchdog.phase!('populating the queue')
         queue.populate(examples, random: ordering_seed, &:id)
         examples_count = examples.size # TODO: figure out which stub value would be best
         success = true
+        watchdog.phase!('starting the reporter')
         @configuration.reporter.report(examples_count) do |reporter|
           @configuration.add_formatter(BuildStatusRecorder)
           FileUtils.mkdir_p('log')
           @configuration.add_formatter(OrderRecorder, open('log/test_order.log', 'w+'))
 
+          watchdog.phase!('before(:suite) hooks')
           @configuration.with_suite_hooks do
             break if @world.wants_to_quit
+            watchdog.phase!('waiting for the first example')
             queue.poll do |example|
+              watchdog.phase!("running #{example.id}")
               success &= example.run(QueueReporter.new(reporter, queue, example))
+              watchdog.phase!("reserving the next example after #{example.id}")
               break if @world.wants_to_quit
             end
+            watchdog.phase!('after(:suite) hooks')
           end
+          watchdog.phase!('finishing the reporter')
         end
+        watchdog.phase!('exiting (at_exit hooks)')
 
         return 0 if @world.non_example_failure
         success ? 0 : @configuration.failure_exit_code

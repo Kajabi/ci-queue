@@ -12,6 +12,7 @@ module CI
       attr_accessor :lazy_load_test_helpers
       attr_accessor :skip_stale_tests
       attr_accessor :redis_ssl_verify
+      attr_accessor :watchdog_timeout
       attr_reader :circuit_breakers
       attr_writer :seed, :build_id
       attr_writer :queue_init_timeout, :report_timeout, :inactive_workers_timeout
@@ -62,7 +63,7 @@ module CI
         queue_init_timeout: nil, redis_ttl: 8 * 60 * 60, report_timeout: nil, inactive_workers_timeout: nil,
         export_flaky_tests_file: nil, warnings_file: nil, debug_log: nil, max_missed_heartbeat_seconds: nil, heartbeat_max_test_duration: nil,
         lazy_load: false, lazy_load_stream_batch_size: nil, lazy_load_streaming_timeout: nil, lazy_load_test_helpers: nil,
-        skip_stale_tests: false, redis_ssl_verify: true)
+        skip_stale_tests: false, redis_ssl_verify: true, watchdog_timeout: nil)
         @build_id = build_id
         @circuit_breakers = [CircuitBreaker::Disabled]
         @failure_file = failure_file
@@ -97,6 +98,7 @@ module CI
         @lazy_load_test_helpers = lazy_load_test_helpers
         @skip_stale_tests = skip_stale_tests
         @redis_ssl_verify = redis_ssl_verify
+        @watchdog_timeout = watchdog_timeout
       end
 
       def lazy_load_test_helper_paths

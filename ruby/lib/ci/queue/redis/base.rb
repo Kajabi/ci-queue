@@ -132,7 +132,10 @@ module CI
         end
 
         def created_at=(timestamp)
-          redis.setnx(key('created-at'), timestamp)
+          redis.pipelined do |pipeline|
+            pipeline.setnx(key('created-at'), timestamp)
+            pipeline.expire(key('created-at'), config.redis_ttl)
+          end
         end
 
         def size
@@ -208,6 +211,7 @@ module CI
 
         def increment_test_failed(pipeline: redis)
           pipeline.incr(key('test_failed_count'))
+          pipeline.expire(key('test_failed_count'), config.redis_ttl)
         end
 
         def test_failed
