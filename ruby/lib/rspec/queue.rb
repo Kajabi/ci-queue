@@ -190,6 +190,9 @@ module RSpec
       protected
 
       def mark_as_requeued!(reporter)
+        # This copy only exists to show the failed attempt; it must go through the normal finish.
+        @ci_queue_requeued = nil
+
         @metadata = @metadata.dup # Avoid mutating the @metadata hash of the original Example instance
         @metadata[:execution_result] = execution_result.dup
         @metadata[:ci_queue_requeued] = true # BuildStatusRecorder#example_pending must not acknowledge this copy
@@ -225,6 +228,7 @@ module RSpec
       def finish(reporter, acknowledge: true)
         if acknowledge && reporter.respond_to?(:requeue)
           if @exception && CI::Queue.requeueable?(@exception) && reporter.requeue
+            @ci_queue_requeued = true
             reporter.report_requeue!
             reporter.cancel_run!
             dup.mark_as_requeued!(reporter)
@@ -236,6 +240,12 @@ module RSpec
           else
             reporter.report_success!
           end
+        elsif @ci_queue_requeued
+          # A wrapper such as datadog-ci's RSpec integration reports the example once more with
+          # `finish(reporter, acknowledge: false)` after its own retries. If this attempt was
+          # requeued, it is no longer reserved and its failure must not be recorded: the next
+          # attempt owns the result.
+          return true
         end
 
         super(reporter)
@@ -243,6 +253,7 @@ module RSpec
 
       def reset!
         @exception = nil
+        @ci_queue_requeued = nil
         @metadata[:execution_result] = RSpec::Core::Example::ExecutionResult.new
       end
     end
