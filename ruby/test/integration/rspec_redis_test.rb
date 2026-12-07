@@ -110,6 +110,32 @@ module Integration
       assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
     end
 
+    def test_requeue_with_a_wrapper_that_finishes_the_example_again
+      build_id = 'rspec-second-finish'
+      shim = File.expand_path('../../fixtures/second_finish_suite/second_finish.rb', __FILE__)
+      out, _err = capture_subprocess_io do
+        system(
+          { 'RUBYOPT' => "-r#{shim}" },
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', build_id,
+          '--worker', '1',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          chdir: 'test/fixtures/second_finish_suite/',
+        )
+        assert_equal 0, $?.exitstatus
+      end
+
+      assert_match(/0 failures/, normalize(out))
+      assert_equal '1', @redis.hget("build:#{build_id}:requeues-count", '___total___')
+      assert_equal 0, @redis.zcard("build:#{build_id}:running")
+      assert_equal 3, @redis.scard("build:#{build_id}:processed")
+      assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
+    end
+
     def test_every_build_key_expires
       system(
         @exe,
