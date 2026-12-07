@@ -9,11 +9,15 @@ module QueueHelper
       test_order << test
       failed = !(success.respond_to?(:call) ? success.call(test) : success)
       if failed
-        queue.report_failure!
-        queue.requeue(test) || queue.acknowledge(test.id)
+        if queue.requeue(test.queue_entry)
+          queue.report_requeue!
+        else
+          queue.report_failure!
+          queue.acknowledge(test.queue_entry)
+        end
       else
         queue.report_success!
-        queue.acknowledge(test.id)
+        queue.acknowledge(test.queue_entry)
       end
     end
     test_order

@@ -42,7 +42,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       assert_match(/Expected false to be truthy/, normalize(out)) # failure output
       result = normalize(out.lines.last.strip)
       assert_equal '--- Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', result
@@ -62,7 +62,7 @@ module Integration
               '--timeout', '1',
               '--max-requeues', '1',
               '--requeue-tolerance', '1',
-              '--heartbeat', '1',
+              '--heartbeat', '5',
               '-Itest',
               'test/lost_test.rb',
               chdir: 'test/fixtures/',
@@ -71,7 +71,7 @@ module Integration
         end.each(&:join)
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
 
       Tempfile.open('warnings') do |warnings_file|
         out, err = capture_subprocess_io do
@@ -86,12 +86,409 @@ module Integration
             )
         end
 
-        assert_empty err
+        assert_empty filter_deprecation_warnings(err)
         result = normalize(out.lines[1].strip)
+        # lost_test.rb test_foo has no assertions (only sleep)
         assert_equal "Ran 1 tests, 0 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)", result
-        warnings = JSON.parse(warnings_file.read)
-        assert_equal 1, warnings.size
+        warnings = warnings_file.read.lines.map { |line| JSON.parse(line) }
+        # With lease-based heartbeat, the heartbeat keeps the entry alive for the
+        # full test duration, so the test is never stolen and no warning is generated.
+        assert_equal 0, warnings.size
       end
+    end
+
+    def test_lost_test_with_heartbeat_max_duration
+      # Start worker 0 first so it claims the test before worker 1 starts polling.
+      # Worker 0 heartbeat caps at 0.3s → entry stale at ~t=2 → worker 1 steals at ~t=2.
+      # lost_test sleeps 3s, giving a ~1s window for the steal before the test finishes.
+      _, err = capture_subprocess_io do
+        t0 = Thread.start do
+          system(
+            { 'BUILDKITE' => '1' },
+            @exe, 'run',
+            '--queue', @redis_url,
+            '--seed', 'foobar',
+            '--build', '1',
+            '--worker', '0',
+            '--timeout', '1',
+            '--max-requeues', '1',
+            '--requeue-tolerance', '1',
+            '--heartbeat', '2',
+            '--heartbeat-max-test-duration', '0.3',
+            '-Itest',
+            'test/lost_test.rb',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        # Give worker 0 time to claim the test before worker 1 starts polling.
+        sleep 0.5
+
+        t1 = Thread.start do
+          system(
+            { 'BUILDKITE' => '1' },
+            @exe, 'run',
+            '--queue', @redis_url,
+            '--seed', 'foobar',
+            '--build', '1',
+            '--worker', '1',
+            '--timeout', '1',
+            '--max-requeues', '1',
+            '--requeue-tolerance', '1',
+            '--heartbeat', '2',
+            '--heartbeat-max-test-duration', '0.3',
+            '-Itest',
+            'test/lost_test.rb',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        [t0, t1].each(&:join)
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+
+      Tempfile.open('warnings') do |warnings_file|
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', '1',
+            '--timeout', '1',
+            '--warnings-file', warnings_file.path,
+            '--heartbeat',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+        warnings = warnings_file.read.lines.map { |line| JSON.parse(line) }
+        # Worker 0's heartbeat caps at 0.3s; the entry goes stale ~2s after the last tick
+        # (before lost_test finishes at t=3). Worker 1 steals it, generating a warning.
+        assert warnings.size >= 1, "Expected at least 1 RESERVED_LOST_TEST warning, got #{warnings.size}"
+      end
+    end
+
+    def test_heartbeat_cap_doesnt_affect_fast_tests
+      # With cap enabled, fast-passing tests should complete normally with no entries
+      # going stale. The heartbeat cap should be a no-op when tests finish quickly.
+      _, err = capture_subprocess_io do
+        2.times.map do |i|
+          Thread.start do
+            system(
+              { 'BUILDKITE' => '1' },
+              @exe, 'run',
+              '--queue', @redis_url,
+              '--seed', 'foobar',
+              '--build', '1',
+              '--worker', i.to_s,
+              '--timeout', '1',
+              '--heartbeat', '5',
+              '--heartbeat-max-test-duration', '60',
+              '-Itest',
+              'test/passing_test.rb',
+              chdir: 'test/fixtures/',
+            )
+          end
+        end.each(&:join)
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+
+      Tempfile.open('warnings') do |warnings_file|
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', '1',
+            '--timeout', '1',
+            '--warnings-file', warnings_file.path,
+            '--heartbeat',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+        result = normalize(out.lines[1].strip)
+        assert_equal "Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)", result
+        warnings = warnings_file.read.lines.map { |line| JSON.parse(line) }
+        assert_equal 0, warnings.size, "No tests should be stolen -- heartbeat cap should not have fired"
+      end
+    end
+
+    def test_heartbeat_cap_resets_between_tests
+      # Worker 0 is the sole run worker: it processes test_alpha first (cap fires at 1s,
+      # test completes at 2s — not stolen), then :reset clears capped and it picks up
+      # test_beta. A thief (worker 1) starts only after test_beta is in `running` so it
+      # cannot grab it from the queue; it can only steal if test_beta goes stale.
+      #
+      # With reset working: test_beta heartbeat ticks until cap at t_B+1s, stale at t_B+3s,
+      # finishes at t_B+2.5s → NOT stolen → 0 warnings.
+      # With broken reset: no ticks for test_beta, stale at t_B+2s, finishes at t_B+2.5s
+      # → stolen by the thief → 1 warning.
+      _, err = capture_subprocess_io do
+        t0 = Thread.start do
+          system(
+            { 'BUILDKITE' => '1' },
+            @exe, 'run',
+            '--queue', @redis_url,
+            '--seed', 'foobar',
+            '--build', '1',
+            '--worker', '0',
+            '--timeout', '1',
+            '--max-requeues', '1',
+            '--requeue-tolerance', '1',
+            '--heartbeat', '2',
+            '--heartbeat-max-test-duration', '1',
+            '-Itest',
+            'test/consecutive_capped_tests.rb',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        # Wait for worker 0 to finish test_alpha (2s sleep + up to ~2s startup) and claim
+        # test_beta. Once test_beta is in `running`, the thief cannot grab it from the queue.
+        sleep 5
+
+        t1 = Thread.start do
+          system(
+            { 'BUILDKITE' => '1' },
+            @exe, 'run',
+            '--queue', @redis_url,
+            '--seed', 'foobar',
+            '--build', '1',
+            '--worker', '1',
+            '--timeout', '1',
+            '--max-requeues', '1',
+            '--requeue-tolerance', '1',
+            '--heartbeat', '2',
+            '--heartbeat-max-test-duration', '1',
+            '-Itest',
+            'test/consecutive_capped_tests.rb',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        [t0, t1].each(&:join)
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+
+      Tempfile.open('warnings') do |warnings_file|
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', '1',
+            '--timeout', '1',
+            '--warnings-file', warnings_file.path,
+            '--heartbeat',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+        warnings = warnings_file.read.lines.map { |line| JSON.parse(line) }
+        assert_equal 0, warnings.size, "No tests should be stolen — heartbeat cap must reset between consecutive tests"
+      end
+    end
+
+    def test_lazy_loading_streaming
+      out, err = capture_subprocess_io do
+        threads = 2.times.map do |i|
+          Thread.start do
+            system(
+              { 'BUILDKITE' => '1' },
+              @exe, 'run',
+              '--queue', @redis_url,
+              '--seed', 'foobar',
+              '--build', 'lazy-stream',
+              '--worker', i.to_s,
+              '--timeout', '1',
+              '--lazy-load',
+              '--lazy-load-stream-batch-size', '1',
+              '--lazy-load-stream-timeout', '5',
+              '-Itest',
+              'test/passing_test.rb',
+              chdir: 'test/fixtures/',
+            )
+          end
+        end
+        threads.each(&:join)
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', 'lazy-stream',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+      result = normalize(out.lines[1].strip)
+      assert_equal 'Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)', result
+    end
+
+    # Reproduces the "No leader was elected" bug in lazy-load mode.
+    # When using --test-files (no positional args), non-leader workers must still
+    # enter queue.poll. Without the fix, non-leaders exit immediately with status 0
+    # because minitest's at_exit hook never fires.
+    #
+    # We verify the fix by checking that BOTH workers processed tests (via their
+    # worker queue keys in Redis), not just the leader.
+    def test_lazy_loading_with_test_files_option
+      build_id = 'lazy-test-files'
+      test_files = File.expand_path('../../fixtures/test/passing_test.rb', __FILE__)
+      Tempfile.open('test_files_list') do |f|
+        f.write(test_files)
+        f.flush
+
+        out, err = capture_subprocess_io do
+          threads = 2.times.map do |i|
+            Thread.start do
+              system(
+                { 'BUILDKITE' => '1' },
+                @exe, 'run',
+                '--queue', @redis_url,
+                '--seed', 'foobar',
+                '--build', build_id,
+                '--worker', i.to_s,
+                '--timeout', '5',
+                '--queue-init-timeout', '10',
+                '--lazy-load',
+                '--test-files', f.path,
+                '--lazy-load-stream-batch-size', '1',
+                '--lazy-load-stream-timeout', '10',
+                '-Itest',
+                chdir: 'test/fixtures/',
+              )
+            end
+          end
+          threads.each(&:join)
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+
+        # Verify the non-leader actually entered queue.poll and processed tests.
+        # The leader may process 0 tests if the non-leader is fast enough to drain
+        # the queue before the leader finishes streaming.
+        worker_0_count = @redis.llen("build:#{build_id}:worker:0:queue")
+        worker_1_count = @redis.llen("build:#{build_id}:worker:1:queue")
+
+        assert_operator worker_0_count + worker_1_count, :>=, 100, "All tests should have been processed"
+        assert_operator [worker_0_count, worker_1_count].max, :>, 0, "At least one worker should have processed tests (non-leader likely exited without running minitest if both are 0)"
+
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', build_id,
+            '--timeout', '5',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+        result = normalize(out.lines[1].strip)
+        assert_equal 'Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)', result
+      end
+    end
+
+    # Verifies that dynamically generated test methods (defined in runnable_methods,
+    # not at class load time) work correctly in lazy-load mode. This catches issues
+    # like Shopify's Verdict FLAGS methods not being found on non-leader workers.
+    def test_lazy_loading_dynamic_test_methods
+      build_id = 'lazy-dynamic'
+      test_files = File.expand_path('../../fixtures/test/dynamic_test.rb', __FILE__)
+      Tempfile.open('test_files_list') do |f|
+        f.write(test_files)
+        f.flush
+
+        out, err = capture_subprocess_io do
+          threads = 2.times.map do |i|
+            Thread.start do
+              system(
+                { 'BUILDKITE' => '1' },
+                @exe, 'run',
+                '--queue', @redis_url,
+                '--seed', 'foobar',
+                '--build', build_id,
+                '--worker', i.to_s,
+                '--timeout', '5',
+                '--queue-init-timeout', '10',
+                '--lazy-load',
+                '--test-files', f.path,
+                '--lazy-load-stream-batch-size', '1',
+                '--lazy-load-stream-timeout', '10',
+                '-Itest',
+                chdir: 'test/fixtures/',
+              )
+            end
+          end
+          threads.each(&:join)
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', build_id,
+            '--timeout', '5',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_empty filter_deprecation_warnings(err)
+        # 1 static + 3 dynamic variants = 4 tests
+        result = normalize(out.lines[1].strip)
+        assert_equal 'Ran 4 tests, 4 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)', result
+      end
+    end
+
+    def test_worker_profile_in_report
+      build_id = 'profile-report'
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE' => '1', 'CI_QUEUE_DEBUG' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', build_id,
+          '--worker', '0',
+          '--timeout', '5',
+          '--lazy-load',
+          '--lazy-load-stream-batch-size', '10',
+          '--lazy-load-stream-timeout', '5',
+          '-Itest',
+          'test/passing_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+
+      out, err = capture_subprocess_io do
+        system(
+          { 'CI_QUEUE_DEBUG' => '1' },
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', build_id,
+          '--timeout', '5',
+          chdir: 'test/fixtures/',
+        )
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+      assert_includes out, 'Worker profile summary'
+      assert_includes out, 'leader'
+      assert_includes out, 'Wall Clock'
     end
 
     def test_verbose_reporter
@@ -113,7 +510,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       assert_match(/ATest#test_foo \d+\.\d+ = S/, normalize(out)) # verbose test ouptut
       result = normalize(out.lines.last.strip)
       assert_equal '--- Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', result
@@ -140,7 +537,7 @@ module Integration
         end
 
       assert_includes File.read(log_file.path), 'INFO -- : Finished \'["exists", "build:1:worker:1:queue"]\': 0'
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       result = normalize(out.lines.last.strip)
       assert_equal '--- Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', result
       end
@@ -164,7 +561,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       assert_match(/^\^{3} \+{3}$/m, normalize(out)) # reopen failed step
       output = normalize(out.lines.last.strip)
       assert_equal '--- Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', output
@@ -188,7 +585,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal '--- Ran 3 tests, 0 assertions, 0 failures, 2 errors, 0 skips, 1 requeues in X.XXs', output
     end
@@ -214,7 +611,7 @@ module Integration
 
       refute_predicate $?, :success?
       assert_equal 1, $?.exitstatus
-      assert_equal 'This worker is exiting early because too many failed tests were encountered.', err.chomp
+      assert_equal 'This worker is exiting early because too many failed tests were encountered.', filter_deprecation_warnings(err).chomp
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 47 tests, 47 assertions, 3 failures, 0 errors, 0 skips, 44 requeues in X.XXs', output
 
@@ -233,7 +630,7 @@ module Integration
 
       refute_predicate $?, :success?
       assert_equal 44, $?.exitstatus
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       expected = <<~EXPECTED
         Waiting for workers to complete
         Requeued 44 tests
@@ -269,12 +666,84 @@ module Integration
 
       refute_predicate $?, :success?
       assert_equal 40, $?.exitstatus
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       expected = <<~EXPECTED
         Waiting for workers to complete
         No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?
       EXPECTED
       assert_equal expected.strip, normalize(out.lines[0..2].join.strip)
+    end
+
+    def test_max_test_failed_while_leader_is_streaming
+      build_id = 'max-test-failed-while-streaming'
+      test_file = File.expand_path('../../fixtures/test/failing_test.rb', __FILE__)
+      entries = 10.times.map { |i| CI::Queue::QueueEntry.format("FailingTest#test_failing_#{i}", test_file) }
+
+      with_streaming_leader(build_id, entries) do
+        _, err = capture_subprocess_io do
+          system(
+            @exe, 'run',
+            '--queue', @redis_url,
+            '--seed', 'foobar',
+            '--build', build_id,
+            '--worker', '1',
+            '--timeout', '5',
+            '--lazy-load',
+            '--max-test-failed', '1',
+            '-Itest',
+            'test/failing_test.rb',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        refute_predicate $?, :success?
+        assert_equal 'This worker is exiting early because too many failed tests were encountered.', filter_deprecation_warnings(err).chomp
+
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', build_id,
+            '--timeout', '5',
+            '--max-test-failed', '1',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_equal 44, $?.exitstatus
+        assert_empty filter_deprecation_warnings(err)
+        output = normalize(out)
+        refute_includes output, 'No leader was elected'
+        assert_includes output, 'Ran 1 tests, 1 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)'
+        assert_includes output, 'Encountered too many failed tests. Test run was ended early.'
+        assert_includes output, 'Error 1 of 1'
+        assert_equal "At least 9 tests weren't run (the leader hadn't finished streaming tests to the queue).", output.lines.last.strip
+      end
+    end
+
+    def test_report_timeout_while_leader_is_streaming
+      build_id = 'report-timeout-while-streaming'
+      test_file = File.expand_path('../../fixtures/test/passing_test.rb', __FILE__)
+      entries = 3.times.map { |i| CI::Queue::QueueEntry.format("PassingTest#test_passing_#{i}", test_file) }
+
+      with_streaming_leader(build_id, entries) do
+        out, err = capture_subprocess_io do
+          system(
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', build_id,
+            '--timeout', '1',
+            chdir: 'test/fixtures/',
+          )
+        end
+
+        assert_equal 43, $?.exitstatus
+        assert_empty filter_deprecation_warnings(err)
+        output = normalize(out)
+        refute_includes output, 'No leader was elected'
+        assert_includes output, 'Timed out waiting for tests to be executed.'
+        assert_equal "At least 3 tests weren't run (the leader hadn't finished streaming tests to the queue).", output.lines.last.strip
+      end
     end
 
     def test_circuit_breaker
@@ -295,9 +764,107 @@ module Integration
         )
       end
 
-      assert_equal "This worker is exiting early because it encountered too many consecutive test failures, probably because of some corrupted state.\n", err
+      # Requeued failures don't count toward the circuit breaker. The worker
+      # processes more tests than the old behavior (which stopped at 3).
+      # Exact count depends on queue ordering, but must be > 3.
       output = normalize(out.lines.last.strip)
-      assert_equal 'Ran 3 tests, 3 assertions, 0 failures, 0 errors, 0 skips, 3 requeues in X.XXs', output
+      ran_count = output.match(/Ran (\d+) tests/)[1].to_i
+      assert ran_count > 3,
+        "Expected more than 3 tests to run (requeues shouldn't trip breaker), got: #{output}"
+    end
+
+    def test_consecutive_requeue_circuit_breaker_fences_unhealthy_worker
+      build_id = 'consecutive-requeue-breaker'
+      worker_a_status = nil
+      out, err = capture_subprocess_io do
+        system(
+          { 'CORRUPTED_WORKER' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', build_id,
+          '--worker', 'corrupted',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          '--max-consecutive-failures', '1',
+          '--max-consecutive-requeues', '3',
+          '-Itest',
+          'test/requeue_circuit_breaker_test.rb',
+          chdir: 'test/fixtures/',
+        )
+        worker_a_status = $?.exitstatus
+      end
+
+      assert_equal 0, worker_a_status
+      assert_match(/Ran 3 tests, 3 assertions, 0 failures, 0 errors, 0 skips, 3 requeues/, normalize(out))
+      assert_equal "This worker is exiting early because it requeued too many consecutive tests, probably because of some corrupted state.\n", filter_deprecation_warnings(err)
+      refute_includes err, 'too many consecutive test failures'
+      assert_equal '3', @redis.hget("build:#{build_id}:requeues-count", '___total___')
+      assert_equal 3, @redis.llen("build:#{build_id}:worker:corrupted:queue")
+      assert_equal 6, @redis.llen("build:#{build_id}:queue"), 'Requeued tests should remain available'
+
+      worker_b_status = nil
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', build_id,
+          '--worker', 'healthy',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          '--max-consecutive-failures', '1',
+          '--max-consecutive-requeues', '3',
+          '-Itest',
+          'test/requeue_circuit_breaker_test.rb',
+          chdir: 'test/fixtures/',
+        )
+        worker_b_status = $?.exitstatus
+      end
+
+      assert_equal 0, worker_b_status
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/Ran 6 tests, 6 assertions, 0 failures, 0 errors, 0 skips, 0 requeues/, normalize(out))
+
+      report_status = nil
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', build_id,
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+        report_status = $?.exitstatus
+      end
+
+      assert_equal 0, report_status
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/Ran 6 tests, 9 assertions, 0 failures, 0 errors, 0 skips, 3 requeues/, normalize(out))
+    end
+
+    def test_circuit_breaker_without_requeues
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '--max-requeues', '0',
+          '--max-consecutive-failures', '3',
+          '-Itest',
+          'test/failing_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+
+      assert_equal "This worker is exiting early because it encountered too many consecutive test failures, probably because of some corrupted state.\n", filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 3 tests, 3 assertions, 3 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
     end
 
     def test_redis_runner
@@ -317,7 +884,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', output
 
@@ -337,7 +904,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 6 tests, 4 assertions, 2 failures, 1 errors, 0 skips, 3 requeues in X.XXs', output
     end
@@ -358,7 +925,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
 
@@ -377,7 +944,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'All tests were ran already', output
     end
@@ -398,7 +965,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 200 tests, 200 assertions, 100 failures, 0 errors, 0 skips, 100 requeues in X.XXs', output
 
@@ -418,9 +985,448 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'All tests were ran already', output
+    end
+
+    def test_lazy_load_retry_exits_without_reserving_tests_when_queue_is_almost_empty
+      build_id = 'lazy-load-retry-queue-almost-empty'
+      test_file = File.expand_path('../../fixtures/test/passing_test.rb', __FILE__)
+      entries = 3.times.map { |i| CI::Queue::QueueEntry.format("PassingTest#test_passing_#{i}", test_file) }
+      busy_worker = CI::Queue::Redis.new(
+        @redis_url,
+        CI::Queue::Configuration.new(build_id: build_id, worker_id: '0', timeout: 5),
+      )
+      capture_io { busy_worker.stream_populate(entries) }
+      reserved_count = 0
+      busy_worker.poll do
+        reserved_count += 1
+        break if reserved_count == 2
+      end
+
+      assert_equal 1, @redis.llen("build:#{build_id}:queue")
+      assert_equal 2, @redis.zcard("build:#{build_id}:running")
+
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'automatic' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', build_id,
+          '--worker', '1',
+          '--timeout', '5',
+          '--lazy-load',
+          '-Itest',
+          'test/passing_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+
+      assert_predicate $?, :success?
+      assert_empty filter_deprecation_warnings(err)
+      assert_equal <<~OUTPUT, normalize(out)
+        1 tests left and 2 workers running.
+        Queue almost empty, exiting early...
+      OUTPUT
+      assert_equal 1, @redis.llen("build:#{build_id}:queue")
+      assert_empty @redis.hgetall("build:#{build_id}:worker-errors")
+    end
+
+    def test_automatic_retry_reruns_failed_tests_so_report_can_succeed
+      # Simulate the scenario from the Sam O'Brien / Steph Sachrajda incident:
+      # A test fails on the first run (flaky infra timeout). Buildkite auto-retries
+      # the step (LSO). The retried worker finds the main queue exhausted and exits 0,
+      # making the step green. But error_reports persist in Redis, so the separate
+      # "Post Merge Testing Summary" (report command) still fails.
+      #
+      # Expected fix: automatic retry should re-run failed tests (retry_queue),
+      # not silently exit 0 when there are unresolved failures.
+
+      # First run: the flaky test fails (FLAKY_TEST_PASS not set → assert_equal '1', nil fails)
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 2 tests, 2 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
+
+      # Buildkite auto-retries the step. The flaky condition is resolved (FLAKY_TEST_PASS=1).
+      # BUG: with BUILDKITE_RETRY_TYPE=automatic, manual_retry? returns false, so the runner
+      # skips retry_queue and finds the main queue exhausted → exits 0 without re-running
+      # the failed test. Error report stays in Redis.
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'automatic', 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      # After the fix, the automatic retry should re-run the failed test and report success.
+      # Worker 2 has no per-worker log — must fall back to error-reports.
+      assert_match(/Retrying failed tests/, out)
+
+      # The report step runs after all workers complete. After the fix, the failed test
+      # passed on automatic retry so error_reports should be empty → report succeeds.
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', '1',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/0 failures/, normalize(out))
+    end
+
+    def test_automatic_retry_report_still_fails_when_test_keeps_failing
+      # Inverse of test_automatic_retry_reruns_failed_tests_so_report_can_succeed.
+      # When the failing test also fails on automatic retry, the report must still
+      # report the failure — we must not incorrectly suppress errors.
+
+      # First run: flaky test fails
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 2 tests, 2 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
+
+      # Automatic retry: FLAKY_TEST_PASS still not set → test fails again on retry
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'automatic' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+
+      # Report must still fail — the test failed on retry too
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', '1',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      # Test failed on original run AND on retry — aggregate shows multiple failures.
+      # The key invariant: error-reports are non-empty and the report still fails.
+      assert_match(/FlakyTest#test_flaky/, out)
+      refute_match(/0 failures/, normalize(out))
+    end
+
+    def test_rebuild_retries_failed_tests_from_different_worker
+      # Simulates a Buildkite rebuild: worker 1 runs and fails a test, then
+      # a DIFFERENT worker (worker 2) is spawned in the rebuild with
+      # BUILDKITE_RETRY_COUNT=1, BUILDKITE_RETRY_TYPE=manual.
+      # Worker 2 has an empty per-worker log — it must fall back to
+      # error-reports to find the failed test and retry it.
+
+      # First run: worker 1 runs flaky_test.rb, test_flaky fails
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 2 tests, 2 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
+
+      # Rebuild: DIFFERENT worker (--worker 2) retries with manual retry env vars.
+      # Worker 2 has no per-worker log for this build — retry_queue must fall back
+      # to error-reports to find the failed test.
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual', 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/Retrying failed tests/, out)
+
+      # Report should show 0 failures — the test passed on retry
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', '1',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/0 failures/, normalize(out))
+    end
+
+    def test_rebuild_report_still_fails_when_test_keeps_failing
+      # Inverse: different worker retries the failing test but it still fails.
+      # Report must still show the failure.
+
+      # First run: worker 1 runs flaky_test.rb, test_flaky fails
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 2 tests, 2 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
+
+      # Rebuild: different worker, FLAKY_TEST_PASS NOT set → test fails again
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+
+      # Report must still fail — the test failed on retry too
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', '1',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/FlakyTest#test_flaky/, out)
+      refute_match(/0 failures/, normalize(out))
+    end
+
+    def test_same_worker_manual_retry_reruns_failed_tests
+      # Same worker retries (per-worker log exists): the fallback to error-reports
+      # should NOT be needed — the per-worker log intersection finds the failure directly.
+
+      # First run: worker 1 fails test_flaky
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      output = normalize(out.lines.last.strip)
+      assert_equal 'Ran 2 tests, 2 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
+
+      # Same worker retries — per-worker log should yield the failed test
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual', 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/Retrying failed tests/, out)
+
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'report',
+          '--queue', @redis_url,
+          '--build', '1',
+          '--timeout', '1',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/0 failures/, normalize(out))
+    end
+
+    def test_rebuild_different_worker_with_no_failures_exits_cleanly
+      # Different worker retries but there's nothing in error-reports (no failures).
+      # Both per-worker log AND fallback yield empty → should exit cleanly.
+
+      # First run: worker 1, all tests pass (FLAKY_TEST_PASS=1 so no failures)
+      out, err = capture_subprocess_io do
+        system(
+          { 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      # Worker 2 retries with empty per-worker log AND empty error-reports
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual', 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/All tests were ran already/, out)
+    end
+
+    def test_report_waits_for_retry_worker_to_clear_failures
+      # Simulates the race condition seen in build 900737:
+      # - Report step starts (BUILDKITE_RETRY_COUNT=1), sees queue exhausted immediately,
+      #   but error-reports still has a failure from the original run.
+      # - A retry worker is concurrently running the failed test.
+      # - Without the fix, report exits immediately and cancels the retry worker.
+      # - With the fix, report waits up to inactive_workers_timeout for
+      #   retry workers to clear error-reports before reporting.
+
+      # First run: worker 1 fails a test
+      out, err = capture_subprocess_io do
+        system(
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '1',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/1 failures/, normalize(out))
+
+      # Start the report concurrently — it should block waiting for retry workers
+      report_out = nil
+      report_err = nil
+      report_thread = Thread.new do
+        report_out, report_err = capture_subprocess_io do
+          system(
+            { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual' },
+            @exe, 'report',
+            '--queue', @redis_url,
+            '--build', '1',
+            '--timeout', '1',
+            '--inactive-workers-timeout', '10',
+            chdir: 'test/fixtures/',
+          )
+        end
+      end
+
+      # Give the report a moment to start, then run the retry worker which
+      # re-runs the failed test and clears error-reports
+      sleep 0.3
+      out, err = capture_subprocess_io do
+        system(
+          { 'BUILDKITE_RETRY_COUNT' => '1', 'BUILDKITE_RETRY_TYPE' => 'manual', 'FLAKY_TEST_PASS' => '1' },
+          @exe, 'run',
+          '--queue', @redis_url,
+          '--seed', 'foobar',
+          '--build', '1',
+          '--worker', '2',
+          '--timeout', '1',
+          '-Itest',
+          'test/flaky_test.rb',
+          chdir: 'test/fixtures/',
+        )
+      end
+      assert_empty filter_deprecation_warnings(err)
+      assert_match(/Retrying failed tests/, out)
+
+      report_thread.join(15)
+      assert_empty filter_deprecation_warnings(report_err || '')
+      assert_match(/0 failures/, normalize(report_out || ''))
     end
 
     def test_retry_fails_when_test_run_is_expired
@@ -439,7 +1445,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
 
@@ -462,7 +1468,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal "The test run is too old and can't be retried", output
     end
@@ -482,7 +1488,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 100 tests, 100 assertions, 100 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
 
@@ -497,7 +1503,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       expect = 'Ran 100 tests, 100 assertions, 100 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)'
       assert_equal expect, normalize(out.strip.lines[1].strip)
 
@@ -511,9 +1517,14 @@ module Integration
       error_reports = queue.build.error_reports
       assert_equal 100, error_reports.size
 
-      error_reports.keys.each_with_index do |test_id, index|
+      queue.build.failed_test_entries.each_with_index do |entry, index|
+        test_id = CI::Queue::QueueEntry.test_id(entry)
         queue.instance_variable_set(:@reserved_tests, Concurrent::Set.new([test_id]))
-        queue.build.record_success(test_id.dup, stats: {
+        reserved_entries = queue.instance_variable_get(:@reserved_entries) || Concurrent::Map.new
+        reserved_entries[test_id] = entry
+        queue.instance_variable_set(:@reserved_entries, reserved_entries)
+        queue.build.record_success(entry)
+        queue.build.record_stats({
           'assertions' => index + 1,
           'errors' => 0,
           'failures' => 0,
@@ -537,7 +1548,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'All tests were ran already', output
 
@@ -552,7 +1563,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       expect = 'Ran 100 tests, 100 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)'
       assert_equal expect, normalize(out.strip.lines[1].strip)
     end
@@ -574,7 +1585,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 0 tests, 0 assertions, 0 failures, 0 errors, 0 skips, 0 requeues in X.XXs', output
     end
@@ -582,7 +1593,10 @@ module Integration
     def test_test_data_reporter
       out, err = capture_subprocess_io do
         system(
-          {'CI_QUEUE_FLAKY_TESTS' => 'test/ci_queue_flaky_tests_list.txt'},
+          {
+            'CI_QUEUE_FLAKY_TESTS' => 'test/ci_queue_flaky_tests_list.txt',
+            'CI_QUEUE_PARALLEL_WORKER_ID' => '7',
+          },
           @exe, 'run',
           '--queue', @redis_url,
           '--seed', 'foobar',
@@ -597,7 +1611,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 9 tests, 6 assertions, 1 failures, 1 errors, 1 skips, 2 requeues in X.XXs', output
 
@@ -649,6 +1663,15 @@ module Integration
 
       assert_equal 'ATest#test_flaky_passes', failures[4][:test_id]
       assert_equal 'success', failures[4][:test_result]
+
+      # Parallel worker metadata is stamped per execution, in the worker
+      # process, so per-process execution order is reconstructable.
+      assert_equal [7], failures.map { |f| f[:parallel_worker_id] }.uniq
+      assert_equal 1, failures.map { |f| f[:parallel_worker_pid] }.uniq.size
+      assert_kind_of Integer, failures.first[:parallel_worker_pid]
+      assert_equal((0...failures.size).to_a, failures.map { |f| f[:parallel_worker_test_index] }.sort)
+      # The requeued execution of ATest#test_bar ran before its final one.
+      assert failures[0][:parallel_worker_test_index] < failures[1][:parallel_worker_test_index]
     end
 
     def test_test_data_time_reporter
@@ -699,7 +1722,7 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
       assert_equal 'Ran 9 tests, 6 assertions, 1 failures, 1 errors, 1 skips, 2 requeues in X.XXs', output
 
@@ -910,8 +1933,9 @@ module Integration
           chdir: 'test/fixtures/',
         )
       end
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last.strip)
+      # 8 = sum of test.assertions from Minitest (skip counts as 1 in some versions)
       assert_equal 'Ran 11 tests, 8 assertions, 2 failures, 1 errors, 1 skips, 4 requeues in X.XXs', output
 
       Tempfile.open('warnings') do |warnings_file|
@@ -927,13 +1951,13 @@ module Integration
         end
 
         warnings_file.rewind
-        content = JSON.parse(warnings_file.read)
+        content = warnings_file.read.lines.map { |line| JSON.parse(line) }
         assert_equal 1, content.size
         assert_equal "RESERVED_LOST_TEST", content[0]["type"]
         assert_equal "Atest#test_bar", content[0]["test"]
         assert_equal 2, content[0]["timeout"]
 
-        assert_empty err
+        assert_empty filter_deprecation_warnings(err)
         output = normalize(out)
 
         expected_output = <<~END
@@ -1009,7 +2033,7 @@ module Integration
         )
       end
 
-      assert_empty err
+      assert_empty filter_deprecation_warnings(err)
       output = normalize(out.lines.last)
       assert_equal <<~END, output
         Ran 1 tests, 1 assertions, 1 failures, 0 errors, 0 skips, 0 requeues in X.XXs
@@ -1056,7 +2080,25 @@ module Integration
     private
 
     def normalize_xml(output)
-      freeze_xml_timing(rewrite_paths(output))
+      normalize_backtrace(freeze_xml_timing(rewrite_paths(output)))
+    end
+
+    # Streams `entries` to the queue like a lazy-load leader, then pauses before
+    # marking the queue ready, so the block runs while the leader is still streaming.
+    def with_streaming_leader(build_id, entries)
+      tests = Enumerator.new do |yielder|
+        entries.each { |entry| yielder << entry }
+        Fiber.yield # pause stream_populate here until the fiber is resumed
+      end
+      leader = CI::Queue::Redis.new(
+        @redis_url,
+        CI::Queue::Configuration.new(build_id: build_id, worker_id: 'leader', timeout: 5),
+      )
+      stream = Fiber.new { leader.stream_populate(tests, batch_size: 1) }
+      capture_io { stream.resume }
+      yield
+    ensure
+      capture_io { stream.resume } if stream&.alive?
     end
   end
 end

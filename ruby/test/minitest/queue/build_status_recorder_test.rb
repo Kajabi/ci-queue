@@ -39,14 +39,21 @@ module Minitest::Queue
       second_reporter.record(result('g', requeued: true))
       reserve(second_queue, "h")
       second_reporter.record(result('h', skipped: true, requeued: true))
+      # W2 passes "b" (W1 had errored): stat correction subtracts W1's error. W2 records h as requeue (not success), so h stays in error_reports.
+      reserve(second_queue, "b")
+      second_reporter.record(result('b'))
 
+      # 9 runs × 1 assertion each (helper sets runnable.assertions += 1); real assertion count from delta_for
       assert_equal 9, summary.assertions
+      # W1: a, h (2 failures). W2: c. h's error report is not replaced (W2 recorded requeue), so no correction for h.
       assert_equal 3, summary.failures
-      assert_equal 3, summary.errors
-      assert_equal 2, summary.skips
-      assert_equal 1, summary.requeues
+      assert_equal 2, summary.errors
+      assert_equal 1, summary.skips
+      assert_equal 2, summary.requeues
+      # a, c, d, f, and h (W2 recorded h as requeue, so h's error report was not replaced/deleted)
       assert_equal 5, summary.error_reports.size
-      assert_equal 0, summary.flaky_reports.size
+      # W2's success on "b" replaced W1's error, so record_flaky("b") was called
+      assert_equal 1, summary.flaky_reports.size
     end
 
     def test_retrying_test
@@ -76,6 +83,8 @@ module Minitest::Queue
       second_reporter.record(result("a"))
       assert_equal 0, summary.error_reports.size
       assert_equal 1, @queue.test_failed
+      # Second worker's record_success returned false (duplicate ack), so local counters were not incremented
+      assert_equal 0, second_reporter.skips
     end
 
     def test_retrying_test_reverse
@@ -105,6 +114,8 @@ module Minitest::Queue
       second_reporter.record(result("a", failure: "Something went wrong"))
       assert_equal 0, summary.error_reports.size
       assert_equal 0, @queue.test_failed
+      # Second worker's record_error returned false (duplicate ack), so local counters were not incremented
+      assert_equal 0, second_reporter.failures
     end
 
     def test_static_queue_record_success
@@ -121,10 +132,54 @@ module Minitest::Queue
       assert_equal 0, static_reporter.requeues
     end
 
+    def test_duplicate_success_does_not_increment_skips
+      # Worker 1 records success for "a" first
+      reserve(@queue, "a")
+      @reporter.record(result("a", skipped: true))
+      assert_equal 1, @reporter.skips
+
+      # Worker 2 records success for same test "a" (duplicate ack)
+      second_queue = worker(2)
+      second_reporter = BuildStatusRecorder.new(build: second_queue.build)
+      second_reporter.start
+      reserve(second_queue, "a")
+      second_reporter.record(result("a", skipped: true))
+
+      # Second reporter did not increment skips because record_success returned false
+      assert_equal 0, second_reporter.skips
+    end
+
+    def test_build_record_methods_return_boolean
+      # Redis build: first to ack returns true, duplicate returns false
+      reserve(@queue, "a")
+      entry_a = Minitest::Queue.fake_entry("a").queue_entry
+      assert_equal true, @queue.build.record_success(entry_a)
+      entry_b = Minitest::Queue.fake_entry("b").queue_entry
+      assert_equal true, @queue.build.record_requeue(entry_b)
+
+      second_queue = worker(2)
+      reserve(second_queue, "a")
+      assert_equal false, second_queue.build.record_success(entry_a)
+    end
+
+    def test_static_build_record_returns_true
+      static_queue = CI::Queue::Static.new(['test_example'], CI::Queue::Configuration.new(build_id: '42', worker_id: '1'))
+      build = static_queue.build
+
+      entry = CI::Queue::QueueEntry.format("test_example", __FILE__)
+      assert_equal true, build.record_success(entry)
+      assert_equal true, build.record_requeue(entry)
+      assert_equal true, build.record_error(entry, "payload")
+    end
+
     private
 
     def reserve(queue, method_name)
-      queue.instance_variable_set(:@reserved_tests, Concurrent::Set.new([Minitest::Queue::SingleExample.new("Minitest::Test", method_name).id]))
+      entry = Minitest::Queue.fake_entry(method_name)
+      queue.instance_variable_set(:@reserved_tests, Concurrent::Set.new([entry.id]))
+      reserved_entries = queue.instance_variable_get(:@reserved_entries) || Concurrent::Map.new
+      reserved_entries[entry.id] = entry.queue_entry
+      queue.instance_variable_set(:@reserved_entries, reserved_entries)
     end
 
     def worker(id)
@@ -137,9 +192,7 @@ module Minitest::Queue
             worker_id: id.to_s,
             timeout: 0.2,
           ),
-        ).populate([
-          Minitest::Queue::SingleExample.new("Minitest::Test", "a")
-        ])
+        ).populate([Minitest::Queue.fake_entry("a")])
       end
       result
     end

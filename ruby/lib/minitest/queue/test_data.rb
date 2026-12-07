@@ -49,7 +49,7 @@ module Minitest
       end
 
       def test_duration
-        @test.time
+        @test.time || 0.0
       end
 
       def test_start_timestamp
@@ -71,6 +71,22 @@ module Minitest
 
       def test_file_line_number
         @test.source_location.last
+      end
+
+      # The parallel_worker_* fields are stamped by
+      # Minitest::Queue.stamp_parallel_worker_metadata in the worker process
+      # that ran the test. They are nil for embedders that don't produce
+      # them (results lacking the accessors, or no worker id configured).
+      def parallel_worker_id
+        @test.parallel_worker_id if @test.respond_to?(:parallel_worker_id)
+      end
+
+      def parallel_worker_test_index
+        @test.parallel_worker_test_index if @test.respond_to?(:parallel_worker_test_index)
+      end
+
+      def parallel_worker_pid
+        @test.parallel_worker_pid if @test.respond_to?(:parallel_worker_pid)
       end
 
       # Error class only considers failures wheras the other error fields also consider skips
@@ -119,6 +135,9 @@ module Minitest
           test_finish_timestamp: test_finish_timestamp,
           test_file_path: test_file_path,
           test_file_line_number: test_file_line_number,
+          parallel_worker_id: parallel_worker_id,
+          parallel_worker_test_index: parallel_worker_test_index,
+          parallel_worker_pid: parallel_worker_pid,
           error_class: error_class,
           error_message: error_message,
           error_file_path: error_file_path,
@@ -137,11 +156,13 @@ module Minitest
       def error_location(exception)
         @error_location ||= begin
           last_before_assertion = ''
-          exception.backtrace.reverse_each do |s|
-            break if s =~ /in .(assert|refute|flunk|pass|fail|raise|must|wont)/
+          backtrace_for(exception).reverse_each do |s|
+            break if s =~ /in [`'](?:[\w:]*[#.])?(assert|refute|flunk|pass|fail|raise|must|wont)/
 
             last_before_assertion = s
           end
+          return ['unknown', 0] if last_before_assertion.empty?
+
           path = last_before_assertion.sub(/:in .*$/, '')
           # the path includes the linenumber at the end,
           # which is seperated by a :
@@ -150,6 +171,17 @@ module Minitest
           # We return [path, linenumber] here
           [result.first, result.last.to_i]
         end
+      end
+
+      def backtrace_for(exception)
+        backtrace = exception.backtrace
+        return backtrace if backtrace && !backtrace.empty?
+
+        nested_exception = exception.respond_to?(:error) ? exception.error : nil
+        nested_backtrace = nested_exception&.backtrace
+        return nested_backtrace if nested_backtrace && !nested_backtrace.empty?
+
+        []
       end
     end
   end

@@ -41,17 +41,31 @@ module CI
               # it makes sense to retry for a while before giving up.
               reconnect_attempts: reconnect_attempts,
               middlewares: custom_middlewares,
-              # Hosted Redis servers use self signed certificates
-              # (because they do not own the domain they're running on such as compute-1.amazonaws.com)
-              # therefore a full SSL connection verification will fail.
-              # ci-queue should not contain any sensitive data, so we can just disable the verification.
-              ssl_params: { verify_mode: OpenSSL::SSL::VERIFY_NONE },
+              ssl_params: self.class.redis_ssl_params(ssl_verify: redis_ssl_verify?),
               custom: custom_config,
               timeout: DEFAULT_TIMEOUT,
             )
           else
-            @redis = ::Redis.new(url: redis_url, timeout: DEFAULT_TIMEOUT)
+            @redis = ::Redis.new(
+              url: redis_url,
+              timeout: DEFAULT_TIMEOUT,
+              ssl_params: self.class.redis_ssl_params(ssl_verify: redis_ssl_verify?),
+            )
           end
+        end
+
+        # TLS (`rediss://`) connections verify the server certificate and hostname
+        # by default. Some hosted Redis providers present self-signed certificates;
+        # those deployments can either trust the issuing CA (e.g. via `SSL_CERT_FILE`)
+        # or explicitly opt out of verification with `CI_QUEUE_REDIS_SSL_VERIFY=0`.
+        def self.redis_ssl_params(ssl_verify:)
+          ssl_verify ? {} : { verify_mode: OpenSSL::SSL::VERIFY_NONE }
+        end
+
+        def redis_ssl_verify?
+          return true unless @config.respond_to?(:redis_ssl_verify)
+
+          @config.redis_ssl_verify != false
         end
 
         def reconnect_attempts
@@ -60,10 +74,10 @@ module CI
           [0, 0, 0.1, 0.5, 1, 3, 5]
         end
 
-        def with_heartbeat(id)
+        def with_heartbeat(id, lease: nil)
           if heartbeat_enabled?
             ensure_heartbeat_thread_alive!
-            heartbeat_state.set(:tick, id)
+            heartbeat_state.set(:tick, id, lease, Process.clock_gettime(Process::CLOCK_MONOTONIC))
           end
 
           yield
@@ -144,19 +158,26 @@ module CI
         end
 
         def to_a
-          test_ids.reverse.map { |k| index.fetch(k) }
+          test_ids.reverse.map do |entry|
+            index.fetch(entry) do
+              test_id = CI::Queue::QueueEntry.test_id(entry)
+              index.fetch(test_id)
+            end
+          end
         end
 
         def progress
-          total - size
+          progress = total - size
+          progress < 0 ? 0 : progress
         end
 
-        def wait_for_master(timeout: 30)
+        def wait_for_master(timeout: 30, allow_streaming: false)
           return true if master?
           return true if queue_initialized?
+          return true if allow_streaming && streaming?
 
           (timeout * 10 + 1).to_i.times do
-            if queue_initialized?
+            if queue_initialized? || (allow_streaming && streaming?)
               return true
             else
               sleep 0.1
@@ -175,6 +196,10 @@ module CI
             status = master_status
             status == 'ready' || status == 'finished'
           end
+        end
+
+        def streaming?
+          master_status == 'streaming'
         end
 
         def queue_initializing?
@@ -235,18 +260,37 @@ module CI
         end
 
         def read_script(name)
-          ::File.read(::File.join(CI::Queue::DEV_SCRIPTS_ROOT, "#{name}.lua"))
+          resolve_lua_includes(
+            ::File.read(::File.join(CI::Queue::DEV_SCRIPTS_ROOT, "#{name}.lua")),
+            CI::Queue::DEV_SCRIPTS_ROOT,
+          )
         rescue SystemCallError
-          ::File.read(::File.join(CI::Queue::RELEASE_SCRIPTS_ROOT, "#{name}.lua"))
+          resolve_lua_includes(
+            ::File.read(::File.join(CI::Queue::RELEASE_SCRIPTS_ROOT, "#{name}.lua")),
+            CI::Queue::RELEASE_SCRIPTS_ROOT,
+          )
+        end
+
+        def resolve_lua_includes(script, root)
+          script.gsub(/^-- @include (\S+)$/) do
+            ::File.read(::File.join(root, "#{$1}.lua"))
+          end
         end
 
         class HeartbeatProcess
-          def initialize(redis_url, zset_key, processed_key, owners_key, worker_queue_key)
+          MAX_RESTART_ATTEMPTS = 3
+
+          # Cached command marker. Passing this frozen String instead of the
+          # :tick! Symbol avoids allocating a 'tick!' String (from Symbol#to_s)
+          # on every heartbeat, which fires once per running test per worker.
+          TICK_COMMAND = 'tick!'.freeze
+
+          def initialize(redis_url, zset_key, owners_key, leases_key, ssl_verify: true)
             @redis_url = redis_url
+            @ssl_verify = ssl_verify
             @zset_key = zset_key
-            @processed_key = processed_key
             @owners_key = owners_key
-            @worker_queue_key = worker_queue_key
+            @leases_key = leases_key
           end
 
           def boot!
@@ -254,13 +298,13 @@ module CI
             ready_pipe, child_write = IO.pipe
             @pipe.binmode
             @pid = Process.spawn(
+              { 'CI_QUEUE_REDIS_SSL_VERIFY' => @ssl_verify ? '1' : '0' },
               RbConfig.ruby,
               ::File.join(__dir__, "monitor.rb"),
               @redis_url,
               @zset_key,
-              @processed_key,
               @owners_key,
-              @worker_queue_key,
+              @leases_key,
               in: child_read,
               out: child_write,
             )
@@ -290,11 +334,29 @@ module CI
             end
           end
 
-          def tick!(id)
-            send_message(:tick!, id: id)
+          def tick!(id, lease)
+            send_message(TICK_COMMAND, id: id, lease: lease.to_s)
+            @restart_attempts = 0
+          rescue IOError, Errno::EPIPE => error
+            @restart_attempts = (@restart_attempts || 0) + 1
+            raise if @restart_attempts > MAX_RESTART_ATTEMPTS
+
+            restart!
+            retry
           end
 
           private
+
+          def restart!
+            @pipe.close rescue nil
+            begin
+              Process.kill(:TERM, @pid)
+              Process.waitpid2(@pid)
+            rescue Errno::ESRCH, Errno::ECHILD
+              nil
+            end
+            boot!
+          end
 
           def send_message(*message)
             payload = message.to_json
@@ -332,9 +394,9 @@ module CI
           @heartbeat_process ||= HeartbeatProcess.new(
             @redis_url,
             key('running'),
-            key('processed'),
             key('owners'),
-            key('worker', worker_id, 'queue'),
+            key('leases'),
+            ssl_verify: redis_ssl_verify?,
           )
         end
 
@@ -346,19 +408,32 @@ module CI
           Thread.current.name = "CI::Queue#heartbeat"
           Thread.current.abort_on_exception = true
 
-          timeout = config.timeout.to_i
+          capped = false
+
           loop do
-            command = nil
             command = heartbeat_state.wait(1) # waits for max 1 second but wakes up immediately if we receive a command
 
             case command&.first
             when :tick
-              if timeout > 0
-                heartbeat_process.tick!(command.last)
-                timeout -= 1
+              next if capped
+
+              max_duration = config.heartbeat_max_test_duration
+              if max_duration
+                # command = [:tick, entry_id, lease_id, started_at]
+                # Use the absolute start time from when with_heartbeat was called so that
+                # the elapsed calculation is not skewed by heartbeat thread startup delay.
+                elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - command[3]
+                if elapsed >= max_duration
+                  capped = true
+                  next
+                end
               end
+
+              # command = [:tick, entry_id, lease_id, started_at]
+              heartbeat_process.tick!(command[1], command[2])
             when :reset
-              timeout = config.timeout.to_i
+              # Test finished, stop ticking until next test starts
+              capped = false
             when :stop
               break
             end

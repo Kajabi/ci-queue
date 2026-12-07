@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 require 'optparse'
 require 'json'
+require 'fileutils'
 require 'minitest/queue'
 require 'ci/queue'
 require 'digest/md5'
 require 'minitest/reporters/bisect_reporter'
 require 'minitest/reporters/statsd_reporter'
+require 'minitest/queue/queue_population_strategy'
+require 'minitest/queue/worker_profile_reporter'
 
 module Minitest
   module Queue
@@ -14,6 +17,10 @@ module Minitest
 
       Error = Class.new(StandardError)
       MissingParameter = Class.new(Error)
+
+      class << self
+        attr_accessor :run_start, :load_tests_duration, :total_files
+      end
 
       def self.invoke(argv)
         new(argv).run!
@@ -48,6 +55,8 @@ module Minitest
       end
 
       def run_command
+        Runner.run_start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
         require_worker_id!
         # if it's an automatic job retry we should process the main queue
         if manual_retry?
@@ -59,6 +68,16 @@ module Minitest
           if retry_queue.exhausted?
             puts "The retry queue does not contain any failure, we'll process the main queue instead."
           else
+            puts "Retrying failed tests."
+            self.queue = retry_queue
+          end
+        elsif retry? && !queue.rescue_connection_errors { queue.build.failed_tests }.empty?
+          # Automatic Buildkite retry (BUILDKITE_RETRY_TYPE=automatic): the main queue is
+          # exhausted but error_reports from the previous run still exist. Re-run failed
+          # tests so the report step can succeed if they pass this time.
+          reset_counters
+          retry_queue = queue.retry_queue
+          unless retry_queue.exhausted?
             puts "Retrying failed tests."
             self.queue = retry_queue
           end
@@ -84,6 +103,7 @@ module Minitest
         trap('TERM') { Minitest.queue.shutdown! }
         trap('INT') { Minitest.queue.shutdown! }
 
+        queue_prepared = false
         if queue.rescue_connection_errors { queue.exhausted? }
           puts green('All tests were ran already')
         else
@@ -97,19 +117,43 @@ module Minitest
             if remaining <= running
               puts green("Queue almost empty, exiting early...")
             else
-              load_tests
-              populate_queue
+              prepare_queue_for_execution
+              queue_prepared = true
             end
           else
-            load_tests
-            populate_queue
+            prepare_queue_for_execution
+            queue_prepared = true
           end
         end
 
-        at_exit {
+        if queue_config.lazy_load
+          # In lazy-load mode, run minitest explicitly instead of relying on
+          # minitest/autorun's at_exit hook, which may not be registered since
+          # test files haven't been loaded yet. exit! prevents double-execution
+          # if minitest/autorun was loaded by the leader during streaming.
+          #
+          # Re-check exhausted? after booting: slow workers may arrive after the queue
+          # has been fully drained by faster workers. In that case exit cleanly (0)
+          # rather than letting Minitest return false for a 0-test run.
+          #
+          # Also exit when the queue wasn't prepared above, because it was exhausted
+          # or a retried worker found it almost empty. No tests were loaded and the
+          # queue can't resolve entries, so the first test this worker reserved would
+          # crash it.
+          if !queue_prepared || queue.rescue_connection_errors { queue.exhausted? }
+            puts green('All tests were ran already') if queue_prepared
+            verify_reporters!(reporters)
+            exit!(0)
+          end
+          passed = Minitest.run []
           verify_reporters!(reporters)
-        }
-        # Let minitest's at_exit hook trigger
+          exit!(passed ? 0 : 1)
+        else
+          at_exit {
+            verify_reporters!(reporters)
+          }
+          # Let minitest's at_exit hook trigger
+        end
       end
 
       def verify_reporters!(reporters)
@@ -170,11 +214,9 @@ module Minitest
         trap('TERM') { Minitest.queue.shutdown! }
         trap('INT') { Minitest.queue.shutdown! }
 
-        load_tests
-
         @queue = CI::Queue::Grind.new(grind_list, queue_config)
         Minitest.queue = queue
-        populate_queue
+        prepare_queue_for_execution
 
         # Let minitest's at_exit hook trigger
       end
@@ -183,10 +225,9 @@ module Minitest
         invalid_usage! "Missing the FAILING_TEST argument." unless queue_config.failing_test
 
         set_load_path
-        load_tests
         @queue = CI::Queue::Bisect.new(queue_url, queue_config)
         Minitest.queue = queue
-        populate_queue
+        prepare_queue_for_execution
 
         step("Testing the failing test in isolation")
         unless queue.failing_test_present?
@@ -221,7 +262,9 @@ module Minitest
           step(yellow("The failing test was the first test in the test order so there is nothing to bisect."))
           File.write('log/test_order.log', "")
           File.write('log/bisect_test_details.log', "")
-          exit! 1
+          # Bisect ran successfully; there is simply nothing to bisect against.
+          # Reserve non-zero exits for cases where the bisect could not run (see failing_test_present? above).
+          exit! 0
         end
 
         failing_order = queue.candidates
@@ -230,7 +273,10 @@ module Minitest
           step(yellow("The bisection was inconclusive, there might not be any leaky test here."))
           File.write('log/test_order.log', "")
           File.write('log/bisect_test_details.log', "")
-          exit! 1
+          # Bisect ran successfully; the failure did not reproduce on the narrowed-down order.
+          # This is the expected outcome for genuinely flaky tests (timing/async) rather than order-dependent ones.
+          # Reserve non-zero exits for cases where the bisect could not run.
+          exit! 0
         else
           step(green('The following command should reproduce the leak on your machine:'), collapsed: false)
           command = %w(bundle exec minitest-queue --queue - run)
@@ -242,16 +288,16 @@ module Minitest
           puts
 
           File.write('log/test_order.log', failing_order.to_a.map(&:id).join("\n"))
-          
+
           bisect_test_details = failing_order.to_a.map do |test|
             source_location = test.source_location
             file_path = source_location&.first || 'unknown'
             line_number = source_location&.last || -1
             "#{test.id} #{file_path}:#{line_number}"
           end
-          
+
           File.write('log/bisect_test_details.log', bisect_test_details.join("\n"))
-          
+
           exit! 0
         end
       end
@@ -266,7 +312,11 @@ module Minitest
         step("Waiting for workers to complete")
 
         unless supervisor.wait_for_workers { display_warnings(supervisor.build) }
-          unless supervisor.queue_initialized?
+          # A lazy-load leader only marks the queue as initialized once it has
+          # streamed every test, but workers start on the first batch, so the wait
+          # can end (e.g. on --max-test-failed) while it is still streaming.
+          # Check streaming? first: the status only moves from streaming to ready.
+          unless supervisor.streaming? || supervisor.queue_initialized?
             abort! "No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?", 40
           end
 
@@ -276,7 +326,7 @@ module Minitest
             reporter.write_failure_file(queue_config.failure_file) if queue_config.failure_file
             reporter.write_flaky_tests_file(queue_config.export_flaky_tests_file) if queue_config.export_flaky_tests_file
 
-            abort!("#{supervisor.size} tests weren't run.", exit_code)
+            abort!(unrun_tests_message(supervisor), exit_code)
           end
         end
 
@@ -284,6 +334,7 @@ module Minitest
         reporter.write_failure_file(queue_config.failure_file) if queue_config.failure_file
         reporter.write_flaky_tests_file(queue_config.export_flaky_tests_file) if queue_config.export_flaky_tests_file
         exit_code = reporter.report
+        print_worker_profiles(supervisor)
         exit! exit_code
       end
 
@@ -321,7 +372,7 @@ module Minitest
 
       attr_reader :queue_config, :options, :command, :argv
       attr_writer :queue_url
-      attr_accessor :queue, :grind_list, :grind_count, :load_paths, :verbose
+      attr_accessor :queue, :grind_list, :grind_count, :load_paths, :verbose, :test_files_file, :preresolved_test_list
 
       def require_worker_id!
         if queue.distributed?
@@ -336,8 +387,22 @@ module Minitest
         warnings = build.pop_warnings.map do |type, attributes|
           attributes.merge(type: type)
         end.compact
-        File.open(queue_config.warnings_file, 'w') do |f|
-          JSON.dump(warnings, f)
+
+        return if warnings.empty?
+
+        begin
+          # Ensure directory exists
+          dir = File.dirname(queue_config.warnings_file)
+          FileUtils.mkdir_p(dir) unless File.directory?(dir)
+
+          # Write each warning as a separate JSON line (JSONL format)
+          File.open(queue_config.warnings_file, 'a') do |f|
+            warnings.each do |warning|
+              f.puts(JSON.dump(warning))
+            end
+          end
+        rescue => error
+          STDERR.puts "Failed to write warnings: #{error.message}"
         end
       end
 
@@ -345,6 +410,7 @@ module Minitest
         child_pid = fork do
           Minitest.queue = queue
           Minitest::Reporters.use!([Minitest::Reporters::BisectReporter.new])
+          Minitest.load_plugins if Minitest.respond_to?(:load_plugins)
           exit # let minitest excute its at_exit
         end
 
@@ -357,10 +423,6 @@ module Minitest
         queue.build.reset_worker_error
       end
 
-      def populate_queue
-        Minitest.queue.populate(Minitest.loaded_tests, random: ordering_seed)
-      end
-
       def set_load_path
         if paths = load_paths
           paths.split(':').reverse.each do |path|
@@ -369,16 +431,42 @@ module Minitest
         end
       end
 
-      def load_tests
-        argv.sort.each do |f|
-          require File.expand_path(f)
-        end
+      def prepare_queue_for_execution
+        strategy = queue_population_strategy
+        strategy.load_and_populate!
+        Runner.load_tests_duration = strategy.load_tests_duration
+        Runner.total_files = strategy.total_files
+      end
+
+      def queue_population_strategy
+        Minitest::Queue::QueuePopulationStrategy.new(
+          queue: queue,
+          queue_config: queue_config,
+          argv: argv,
+          test_files_file: test_files_file,
+          ordering_seed: ordering_seed,
+          preresolved_test_list: preresolved_test_list,
+        )
       end
 
       def parse(argv)
         parser.parse!(argv)
         command = argv.shift
         return command, argv
+      end
+
+      def print_worker_profiles(supervisor)
+        Minitest::Queue::WorkerProfileReporter.new(supervisor).print_summary
+      end
+
+      def unrun_tests_message(supervisor)
+        # Read the status before the size: tests a streaming leader hasn't pushed
+        # yet aren't in the queue, so the size is only a lower bound.
+        if supervisor.streaming?
+          "At least #{supervisor.size} tests weren't run (the leader hadn't finished streaming tests to the queue)."
+        else
+          "#{supervisor.size} tests weren't run."
+        end
       end
 
       def parser
@@ -487,7 +575,56 @@ module Minitest
           end
 
           help = <<~EOS
-            Sepcify a seed used to shuffle the test suite.
+            Load test files on demand instead of eagerly loading all tests.
+          EOS
+          opts.separator ""
+          opts.on('--lazy-load', help) do
+            queue_config.lazy_load = true
+          end
+
+          help = <<~EOS
+            Batch size for streaming tests to Redis in lazy mode.
+            Defaults to 5000.
+          EOS
+          opts.separator ""
+          opts.on('--lazy-load-stream-batch-size SIZE', Integer, help) do |size|
+            queue_config.lazy_load_stream_batch_size = size
+          end
+
+          help = <<~EOS
+            Read test file paths from FILE (one per line) instead of positional arguments.
+            Useful for large test suites to avoid ARG_MAX limits.
+          EOS
+          opts.separator ""
+          opts.on('--test-files FILE', help) do |file|
+            self.test_files_file = file
+          end
+
+          help = <<~EOS
+            Read a pre-resolved test list from FILE instead of discovering tests from files.
+            Each line must be in the format: TestClass#method_name|path/to/test_file.rb
+            The leader streams entries directly to Redis without loading or discovering tests.
+            Implies lazy-load mode for all workers.
+            When combined with --test-files, entries whose file path appears in that list
+            are skipped and the files are lazily re-discovered (reconciliation).
+          EOS
+          opts.separator ""
+          opts.on('--preresolved-tests FILE', help) do |file|
+            self.preresolved_test_list = file
+            queue_config.lazy_load = true
+          end
+
+          help = <<~EOS
+            Timeout in seconds without new streamed batches before failing.
+            Defaults to the max of --queue-init-timeout and 300 seconds.
+          EOS
+          opts.separator ""
+          opts.on('--lazy-load-stream-timeout SECONDS', Integer, help) do |seconds|
+            queue_config.lazy_load_streaming_timeout = seconds
+          end
+
+          help = <<~EOS
+            Specify a seed used to shuffle the test suite.
             On Buildkite, CircleCI, Heroku CI, and Travis, the commit revision will be used by default.
           EOS
           opts.separator ""
@@ -578,6 +715,15 @@ module Minitest
           end
 
           help = <<~EOS
+            Defines after how many consecutive accepted requeues the worker will be considered unhealthy and stop reserving tests.
+            Defaults to disabled.
+          EOS
+          opts.separator ""
+          opts.on('--max-consecutive-requeues MAX', Integer, help) do |max|
+            queue_config.max_consecutive_requeues = max
+          end
+
+          help = <<~EOS
             Must set this option in report and report_grind command if you set --max-test-duration in the report_grind
           EOS
           opts.on('--track-test-duration', help) do
@@ -625,6 +771,16 @@ module Minitest
           EOS
           opts.on("--heartbeat [SECONDS]", Integer, help) do |time|
             queue_config.max_missed_heartbeat_seconds = time || 30
+          end
+
+          help = <<~EOS
+            Maximum duration in seconds that the heartbeat will tick for a single test.
+            If a test runs longer than this, the heartbeat stops and the test entry becomes
+            eligible for reclamation by another worker.
+            Defaults to timeout * 10 when heartbeat is enabled.
+          EOS
+          opts.on("--heartbeat-max-test-duration SECONDS", Float, help) do |seconds|
+            queue_config.heartbeat_max_test_duration = seconds
           end
 
 

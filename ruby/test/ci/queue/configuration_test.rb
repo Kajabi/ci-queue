@@ -77,6 +77,20 @@ module CI::Queue
       assert_equal(14_400, config.redis_ttl)
     end
 
+    def test_redis_ssl_verify_defaults_to_true
+      assert Configuration.new.redis_ssl_verify
+      assert Configuration.from_env({}).redis_ssl_verify
+    end
+
+    def test_redis_ssl_verify_from_env
+      %w(0 false FALSE).each do |value|
+        refute Configuration.from_env("CI_QUEUE_REDIS_SSL_VERIFY" => value).redis_ssl_verify, value
+      end
+      %w(1 true).each do |value|
+        assert Configuration.from_env("CI_QUEUE_REDIS_SSL_VERIFY" => value).redis_ssl_verify, value
+      end
+    end
+
     def test_parses_file_correctly
       Tempfile.open('flaky_test_file') do |file|
         file.write(SharedTestCases::TEST_NAMES.join("\n") + "\n")
@@ -141,6 +155,97 @@ module CI::Queue
       config.timeout = 120
 
       assert_equal 45, config.report_timeout
+    end
+
+    def test_lazy_load_defaults
+      config = Configuration.new
+      refute config.lazy_load
+      assert_equal 5000, config.lazy_load_stream_batch_size
+    end
+
+    def test_lazy_load_from_env
+      config = Configuration.from_env(
+        "CI_QUEUE_LAZY_LOAD" => "true",
+        "CI_QUEUE_LAZY_LOAD_STREAM_BATCH_SIZE" => "1500",
+      )
+      assert config.lazy_load
+      assert_equal 1500, config.lazy_load_stream_batch_size
+    end
+
+    def test_lazy_load_from_env_false
+      config = Configuration.from_env(
+        "CI_QUEUE_LAZY_LOAD" => "false",
+      )
+      refute config.lazy_load
+    end
+
+    def test_lazy_load_streaming_timeout_defaults
+      config = Configuration.new
+      assert_equal 300, config.lazy_load_streaming_timeout
+    end
+
+    def test_lazy_load_streaming_timeout_defaults_to_queue_init_timeout_when_higher
+      config = Configuration.new(queue_init_timeout: 900)
+      assert_equal 900, config.lazy_load_streaming_timeout
+    end
+
+    def test_lazy_load_streaming_timeout_from_env
+      config = Configuration.from_env(
+        "CI_QUEUE_LAZY_LOAD_STREAM_TIMEOUT" => "120",
+      )
+      assert_equal 120, config.lazy_load_streaming_timeout
+    end
+
+    def test_legacy_lazy_load_env_aliases
+      config = Configuration.from_env(
+        "CI_QUEUE_STREAM_BATCH_SIZE" => "1600",
+        "CI_QUEUE_STREAM_TIMEOUT" => "90",
+        "CI_QUEUE_TEST_HELPERS" => "test/test_helper.rb, test/support/helper.rb",
+      )
+      assert_equal 1600, config.lazy_load_stream_batch_size
+      assert_equal 90, config.lazy_load_streaming_timeout
+      assert_equal ["test/test_helper.rb", "test/support/helper.rb"], config.lazy_load_test_helper_paths
+    end
+
+    def test_new_lazy_load_test_helpers_env
+      config = Configuration.from_env(
+        "CI_QUEUE_LAZY_LOAD_TEST_HELPERS" => "test/test_helper.rb, test/support/helper.rb",
+      )
+      assert_equal ["test/test_helper.rb", "test/support/helper.rb"], config.lazy_load_test_helper_paths
+    end
+
+    def test_heartbeat_max_test_duration_defaults
+      # defaults to timeout*10 when heartbeat is enabled
+      config = Configuration.new(timeout: 5, max_missed_heartbeat_seconds: 1)
+      assert_equal 50, config.heartbeat_max_test_duration
+
+      # nil when heartbeat is disabled (no max_missed_heartbeat_seconds)
+      config = Configuration.new(timeout: 5)
+      assert_nil config.heartbeat_max_test_duration
+
+      # explicit value overrides the default
+      config = Configuration.new(timeout: 5, max_missed_heartbeat_seconds: 1, heartbeat_max_test_duration: 3)
+      assert_equal 3, config.heartbeat_max_test_duration
+    end
+
+    def test_max_consecutive_requeues_is_disabled_by_default
+      config = Configuration.new
+
+      refute(config.circuit_breakers.any? { |breaker| breaker.is_a?(CircuitBreaker::MaxConsecutiveRequeues) })
+    end
+
+    def test_max_consecutive_requeues_can_be_set_during_initialization
+      config = Configuration.new(max_consecutive_requeues: 3)
+
+      assert(config.circuit_breakers.any? { |breaker| breaker.is_a?(CircuitBreaker::MaxConsecutiveRequeues) })
+    end
+
+    def test_max_consecutive_requeues_can_be_assigned
+      config = Configuration.new
+
+      config.max_consecutive_requeues = 3
+
+      assert(config.circuit_breakers.any? { |breaker| breaker.is_a?(CircuitBreaker::MaxConsecutiveRequeues) })
     end
 
   end
