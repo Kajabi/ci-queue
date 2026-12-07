@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 require 'test_helper'
+require 'timeout'
 require 'rspec/queue'
 
 module RSpec::Queue
@@ -97,7 +98,7 @@ module RSpec::Queue
       watchdog = Watchdog.new(timeout: 0.05, interval: 0.01, err: StringIO.new, on_timeout: -> { fired << :fired })
       watchdog.start
 
-      assert_equal :fired, fired.pop(timeout: 2)
+      assert_equal :fired, Timeout.timeout(2) { fired.pop }
     ensure
       watchdog&.stop
     end
