@@ -192,7 +192,7 @@ module RSpec
       def mark_as_requeued!(reporter)
         @metadata = @metadata.dup # Avoid mutating the @metadata hash of the original Example instance
         @metadata[:execution_result] = execution_result.dup
-
+        @metadata[:ci_queue_requeued] = true # BuildStatusRecorder#example_pending must not acknowledge this copy
 
         failure_notification = RSpec::Core::Notifications::FailedExampleNotification.new(self)
         execution_result.exception = @exception

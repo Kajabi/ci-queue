@@ -85,6 +85,31 @@ module Integration
       assert_match(/No errors found/, normalize(out))
     end
 
+    def test_pending_and_skipped_examples_are_acknowledged
+      build_id = 'rspec-pending'
+      out, err = capture_subprocess_io do
+        system(
+          @exe,
+          '--queue', @redis_url,
+          '--seed', '123',
+          '--build', build_id,
+          '--worker', '1',
+          '--timeout', '1',
+          '--max-requeues', '1',
+          '--requeue-tolerance', '1',
+          chdir: 'test/fixtures/pending_suite/',
+        )
+        assert_equal 0, $?.exitstatus
+      end
+
+      assert_empty filter_deprecation_warnings(err)
+      # An unacknowledged example is handed out again after every timeout, so the count would keep growing.
+      assert_match(/4 examples, 0 failures, 3 pending/, normalize(out))
+      assert_equal 0, @redis.zcard("build:#{build_id}:running")
+      assert_equal 4, @redis.scard("build:#{build_id}:processed")
+      assert_equal 0, @redis.hlen("build:#{build_id}:error-reports")
+    end
+
     def test_redis_runner
       out, err = capture_subprocess_io do
         system(
