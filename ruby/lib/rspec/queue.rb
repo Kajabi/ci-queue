@@ -297,14 +297,32 @@ module RSpec
 
         step("Waiting for workers to complete")
 
-        unless supervisor.wait_for_workers
-          unless supervisor.queue_initialized?
-            abort! "No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?"
+        begin
+          unless supervisor.wait_for_workers
+            unless supervisor.queue_initialized?
+              abort! "No leader was elected. This typically means no worker was able to start. Were there any errors during application boot?"
+            end
+
+            unless supervisor.exhausted?
+              abort! "#{supervisor.size} tests weren't run."
+            end
           end
 
-          unless supervisor.exhausted?
-            abort! "#{supervisor.size} tests weren't run."
+          # An evicted or expired queue reads the same as a completed one: it is
+          # exhausted and its error reports are empty. Refuse to report a result
+          # for a build whose bookkeeping is gone.
+          total = supervisor.total
+          progress = supervisor.build.progress
+
+          if total.zero?
+            abort! queue_vanished_message("`total` is 0 -- the queue is empty or was never populated")
           end
+
+          if progress <= 0
+            abort! queue_vanished_message("no test progress was recorded (total=#{total}, progress=#{progress})")
+          end
+        rescue CI::Queue::Redis::LostMaster
+          abort! queue_vanished_message("the leader's record is gone")
         end
 
         errors = supervisor.build.error_reports.sort_by(&:first).map do |_, error_data|
@@ -363,6 +381,13 @@ module RSpec
       private
 
       attr_reader :configuration
+
+      def queue_vanished_message(detail)
+        "Refusing to report a result: #{detail}.\n" \
+          "The queue's Redis keys are missing, so this run cannot be certified as passing. " \
+          "This is not a test failure -- it usually means the keys were evicted (check the " \
+          "ci-queue Redis memory usage) or the build ran longer than CI_QUEUE_REDIS_TTL."
+      end
 
       def setup(options, out, err)
         @options       = options

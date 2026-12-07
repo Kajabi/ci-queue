@@ -7,7 +7,7 @@ local leases_key = KEYS[6]
 
 local entry = ARGV[1]
 local error = ARGV[2]
-local ttl = ARGV[3]
+local ttl = tonumber(ARGV[3])
 local lease_id = ARGV[4]
 
 -- Only the current lease holder can remove the entry from the running set.
@@ -22,6 +22,9 @@ end
 
 redis.call('hdel', requeued_by_key, entry)
 local acknowledged = redis.call('sadd', processed_key, entry) == 1
+if ttl and ttl > 0 then
+  redis.call('expire', processed_key, ttl)
+end
 
 if acknowledged and error ~= "" then
   redis.call('hset', error_reports_key, entry, error)

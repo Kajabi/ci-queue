@@ -47,7 +47,7 @@ module CI
 
           value = key('setup', worker_id)
           _, status = redis.pipelined do |pipeline|
-            pipeline.set(key('master-status'), value, nx: true)
+            pipeline.set(key('master-status'), value, nx: true, ex: config.redis_ttl)
             pipeline.get(key('master-status'))
           end
 
@@ -248,7 +248,7 @@ module CI
           eval_script(
             :release,
             keys: [key('running'), key('worker', worker_id, 'queue'), key('owners'), key('leases')],
-            argv: [],
+            argv: [config.redis_ttl],
           )
           nil
         end
@@ -391,7 +391,7 @@ module CI
               key('leases'),
               key('lease-counter'),
             ],
-            argv: [CI::Queue.time_now.to_f, Redis.requeue_offset],
+            argv: [CI::Queue.time_now.to_f, Redis.requeue_offset, config.redis_ttl],
           )
         end
 
@@ -408,7 +408,7 @@ module CI
               key('leases'),
               key('lease-counter'),
             ],
-            argv: [CI::Queue.time_now.to_f, timeout],
+            argv: [CI::Queue.time_now.to_f, timeout, config.redis_ttl],
           )
 
           if result
@@ -428,7 +428,7 @@ module CI
           # We set a unique value (worker_id) and read it back to make "SET if Not eXists" idempotent in case of a retry.
           value = key('setup', worker_id)
           _, status = redis.pipelined do |pipeline|
-            pipeline.set(key('master-status'), value, nx: true)
+            pipeline.set(key('master-status'), value, nx: true, ex: config.redis_ttl)
             pipeline.get(key('master-status'))
           end
 
