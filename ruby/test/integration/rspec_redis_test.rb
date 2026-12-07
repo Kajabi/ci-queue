@@ -115,7 +115,7 @@ module Integration
       shim = File.expand_path('../../fixtures/second_finish_suite/second_finish.rb', __FILE__)
       out, _err = capture_subprocess_io do
         system(
-          { 'RUBYOPT' => "-r#{shim}" },
+          { 'RUBYOPT' => [ENV['RUBYOPT'], "-r#{shim}"].compact.join(' ') },
           @exe,
           '--queue', @redis_url,
           '--seed', '123',
